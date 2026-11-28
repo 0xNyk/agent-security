@@ -163,6 +163,10 @@ Detector changes need a positive fixture, a neighboring clean fixture, and a wri
 
 Experimental, maintained as capacity permits, and released under the [MIT License](LICENSE). The current release line is `0.3.x`. Release checks live in [RELEASE.md](RELEASE.md); engineering decisions and visual provenance live in the [field notes](docs/field-notes.md) and [brand guide](docs/brand.md).
 
+## Built by Builderz
+
+[Builderz](https://builderz.dev) is a Solana and AI engineering studio. Related public software lives under [builderz-labs](https://github.com/builderz-labs). This repository is published and maintained by [Nyk](https://github.com/0xNyk).
+
 ---
 
 ## From this repo to a working agent OS
