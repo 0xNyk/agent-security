@@ -459,3 +459,69 @@ your token or org settings.
 `~/.local/state/repo-guard/blocked.log` (dir `chmod 700`; override with `$REPO_GUARD_STATE`).
 Records every BLOCK and every honored override (`ALLOWED-OVERRIDE`), tab-separated, with a
 UTC timestamp, source (`SHIM`/`HOOK`), target repo, and argv.
+
+## Solana pre-sign check
+
+`scripts/check-solana-tx.sh` is a local verdict on one serialized transaction (legacy or
+version-0, base64) against a policy file the operator owns. Exit codes match `check-url.sh`:
+`0` ALLOW, `1` REVIEW, `2` BLOCK, `3` usage or internal error. The implementation is
+`solana-presign/check_tx.py` (Python 3 standard library, `python3 -I`). It does not sign,
+does not read a keypair, and does not call a language model.
+
+### What it decides
+
+- **P1.** A program not on `allowed_programs`, or a program index that could not be resolved.
+  Verdict is `on_unknown` (`REVIEW` by default, `BLOCK` if the policy says so).
+- **P2.** System `Assign` or `AssignWithSeed` of the signer to a program other than the
+  System program. BLOCK.
+- **P3.** SPL Token or Token-2022 `SetAuthority` whose current authority is the signer and
+  whose new authority is anyone else, including cleared. BLOCK. Also applied to inner
+  instructions when a simulation returns them.
+- **P4.** Token `Approve` / `ApproveChecked` by the signer above `max_approve_raw` (default
+  any positive amount), or for `u64::MAX`. REVIEW. An amount of 0 is a clear and is not
+  flagged.
+- **P5.** Token `CloseAccount` whose rent destination is not the signer. REVIEW.
+- **P6.** System `AdvanceNonceAccount`. REVIEW. Other nonce instructions are recognized and
+  are not themselves P6.
+- **P7.** Lamports or a capped mint leaving the signer over the per-transaction cap. BLOCK.
+  Static mode sums explicit debits: System `Transfer`, `TransferWithSeed`,
+  `WithdrawNonceAccount` when the nonce account is the signer address, `CreateAccount`, and
+  `CreateAccountWithSeed`. The fee is not included. Token `Transfer` and `TransferChecked`
+  whose authority is the signer are counted. A plain `Transfer` has no mint, so a configured
+  per-mint cap cannot be applied (T1, REVIEW). When simulation succeeds, the static sums
+  are discarded and the cap uses balance deltas, including inner effects and the fee.
+- **P8.** Bytes that are not a decodable transaction. BLOCK.
+- **P9.** `simulation = required` and the RPC URL is missing, unreachable, or the simulation
+  returns an error (including a transaction error). REVIEW, never ALLOW. `optional` falls
+  back to the static result and records `simulation unavailable`.
+- **ALT.** A version-0 message names lookup tables that were not resolved. REVIEW. Resolved
+  means `loadedAddresses` counts match the message, or `getAccountInfo` returned a lookup
+  table account (state discriminant 1, addresses at byte 56). Deactivation is not checked.
+- **IX.** A System or Token instruction whose layout this checker does not recognize,
+  including Token-2022 extension discriminants. REVIEW.
+- **SIGNER.** The policy signer is not a required signer of the transaction. REVIEW.
+
+`simulation = off` does not read `SOLANA_RPC_URL` or `--rpc` and does not open a socket.
+There is no built-in endpoint. When simulation runs, the URL comes from `--rpc`, then
+`SOLANA_RPC_URL`, then the policy `rpc_url`, in that order. The request is a direct
+`simulateTransaction` (`sigVerify` false, `replaceRecentBlockhash` true, inner instructions
+requested). Proxy environment variables are not used. The URL is not printed.
+
+### What it does not decide
+
+- Inner instructions the RPC did not return.
+- Lookup tables that were not resolved, beyond raising ALT.
+- The fee, in static mode. A simulated cap below the fee blocks every simulated transaction.
+- Token-2022 extension layouts.
+- How long a durable nonce remains valid.
+- Program upgrade authority. An allowlisted program other than System and the two Token
+  programs is not decoded instruction by instruction.
+- Accounts the signer controls other than this address and token accounts whose owner field
+  is the signer. A nonce account or a PDA is outside the cap.
+- Whether the simulated state is the state the transaction will land in.
+- Multisig members beyond the authority account named on the instruction.
+
+Every verdict includes a non-empty "not checked" list, including ALLOW. `ALLOW` means the
+configured rules did not fire. It does not prove the transaction is safe. Acceptance
+fixtures and a local mock RPC live in `tests/test-solana-presign.sh`. No live cluster is
+contacted by the tests.
