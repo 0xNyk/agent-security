@@ -23,5 +23,6 @@ allowed_programs = TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
 allowed_programs = ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
 allowed_programs = ComputeBudget111111111111111111111111111111
 
-# Public USDC mint, as an example of a per-mint cap in base units (6 decimals).
-max_outflow_tokens = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v 1000000
+# Optional per-mint cap, repeatable. On its own line, name one mint and a raw
+# amount. A six-decimal stablecoin cap of one whole token is 1000000 base
+# units. This example leaves the cap unset. Add it in the policy you use.

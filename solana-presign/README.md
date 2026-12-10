@@ -22,7 +22,7 @@ Plain text, `key = value`, `#` comments. Unknown keys are an error, so a typo do
 | `signer` | Base58 address whose outflows are measured. Required. It must be a required signer on the transaction, or the verdict is at least REVIEW. |
 | `allowed_programs` | One program id per line. Repeat the key. A program not on the list is REVIEW or BLOCK per `on_unknown`. |
 | `max_outflow_lamports` | Per-transaction cap on SOL leaving `signer`, in lamports. Required. Over the cap is BLOCK. |
-| `max_outflow_tokens` | Optional. `MINT AMOUNT` in raw base units, repeatable. |
+| `max_outflow_tokens` | Optional. One mint, then a raw amount, repeatable. The example policy leaves this unset. |
 | `on_unknown` | `REVIEW` (default) or `BLOCK`. |
 | `simulation` | `off`, `optional` (default if the key is omitted), or `required`. |
 | `rpc_url` | Optional. Used only when simulation is not `off`. Prefer `--rpc` or `SOLANA_RPC_URL` so the URL stays out of the policy file you might commit. |
