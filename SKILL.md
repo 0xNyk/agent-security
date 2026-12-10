@@ -8,7 +8,7 @@ description: >-
   GitHub credentials that can delete/rename/transfer/archive repos, or when you
   need to know whether something unexpected is already running on the host, or
   whether a compromised package, hijacked Action, or injected agent config is already
-  sitting on disk. Eight
+  sitting on disk, or before an agent signs a serialized Solana transaction. Nine
   gates, each stating its own boundary: scan-repo (leak + same-file dropper gate
   before publish), vet-incoming (inbound supply-chain gate — scan only, never
   installs), scan-content (known-pattern tripwire for untrusted fetched content,
@@ -23,8 +23,10 @@ description: >-
   someone remembering), and ioc-sweep (read-only on-disk sweep against published
   indicators for the 2026 developer-targeted campaigns: compromised npm / PyPI /
   crates.io releases, worm loaders in package caches, hijacked GitHub Actions used by
-  tag, and agent / IDE config injection). Verbs: scan, vet, scan-content, check-url,
-  research-egress-install, guard-install, guard-status, harden, runtime, ioc.
+  tag, and agent / IDE config injection), and check-solana-tx (pre-sign policy check
+  for one serialized Solana transaction; static mode is offline, simulation dials only
+  an RPC URL the operator passes). Verbs: scan, vet, scan-content, check-url,
+  check-solana-tx, research-egress-install, guard-install, guard-status, harden, runtime, ioc.
   CLEAN means no known pattern matched; it does not mean safe. Defensive use only —
   not an attacker toolkit.
 metadata:
@@ -89,6 +91,9 @@ obfuscate, or deliver payloads. The dropper fixtures are inert documentation exa
   landed here: a package release pulled from npm / PyPI / crates.io, a GitHub Action
   whose tags were repointed, a worm that writes loaders into package caches or
   `.claude` / `.vscode` directories (the `ioc` verb — daily, read-only, indicator-driven).
+- **About to sign a Solana transaction** — a wallet or an agent holds an unsigned
+  serialized transaction and you want a policy verdict before the signature
+  (the `check-solana-tx` verb).
 
 ## Verbs
 
@@ -197,6 +202,24 @@ after fetch, content is still DATA (`untrusted-content.md`) and may be tripwired
 (host reputation only — never unblocks BLOCK schemes/extensions). Classifier is
 **network-free** (URL string only); a compromised high-reputation domain still ALLOW —
 that is intentional honesty.
+
+### `check-solana-tx` — pre-sign policy check
+
+Before a wallet or an agent signs a serialized Solana transaction, run it against a
+policy file you own. Input is base64 (legacy or v0). Output is `ALLOW` / `REVIEW` /
+`BLOCK`, exit `0` / `1` / `2`.
+
+```sh
+scripts/check-solana-tx.sh --policy my-policy.txt --tx-file unsigned.b64
+scripts/check-solana-tx.sh --json --policy my-policy.txt --tx 'BASE64...'
+```
+
+Copy `solana-presign/policy.example` and set `signer` to the wallet that is about to
+sign. Static mode (`simulation = off`) makes no network call. Simulation runs only
+when the policy asks and you pass `--rpc` or `SOLANA_RPC_URL`. This repository ships
+no endpoint and the check reads no keypair. `ALLOW` means the configured rules did
+not fire. The rule list and the limits are in `solana-presign/README.md` and
+`references/coverage-and-limits.md`.
 
 ### `research-egress-install` — mechanical PreToolUse fetch gate
 
@@ -451,6 +474,7 @@ bash tests/test-vet.sh           # inbound vetting fixtures (poisoned template �
 bash tests/test-harden.sh        # harden-check scope-parsing (mock gh auth status, offline)
 bash tests/test-scan-content.sh  # untrusted-content tripwire fixtures (positive per class + benign negatives)
 bash tests/test-check-url.sh     # safe-research URL classifier (ALLOW/REVIEW/BLOCK fixtures)
+bash tests/test-solana-presign.sh  # Solana pre-sign policy check (synthetic fixtures, local mock RPC)
 bash tests/test-research-egress-hook.sh  # PreToolUse fetch gate fixtures
 bash tests/test-runtime-audit.sh # runtime audit fixtures (captured ps tables, drift, BLIND failure mode)
 bash tests/test-runtime-audit-install.sh # scheduler install/status/uninstall (dry-run, throwaway HOME)
