@@ -11,6 +11,8 @@ blocked.log
 .DS_Store
 *.swp
 *~
+__pycache__/
+*.pyc
 
 # scratch
 *.tmp

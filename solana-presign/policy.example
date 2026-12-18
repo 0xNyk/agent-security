@@ -1,0 +1,28 @@
+# Example pre-sign policy. Copy it and set `signer` to the wallet that is
+# about to sign. Amounts are raw base units (lamports, token base units).
+#
+# simulation = off never contacts the network. Change it to optional or
+# required only when you also pass --rpc or set SOLANA_RPC_URL. This file
+# intentionally has no RPC URL.
+#
+# The signer below is 32 bytes of 0x11, a synthetic address for the example
+# and the test fixtures. It is not a wallet anyone should use.
+
+signer = 29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2
+max_outflow_lamports = 100000000
+on_unknown = REVIEW
+simulation = off
+max_approve_raw = 0
+
+# System, Token, Token-2022, Associated Token Account, Compute Budget.
+# Anything else is REVIEW (on_unknown). Token-2022 extension instructions
+# are still REVIEW: this checker does not decode them.
+allowed_programs = 11111111111111111111111111111111
+allowed_programs = TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+allowed_programs = TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
+allowed_programs = ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
+allowed_programs = ComputeBudget111111111111111111111111111111
+
+# Optional per-mint cap, repeatable. On its own line, name one mint and a raw
+# amount. A six-decimal stablecoin cap of one whole token is 1000000 base
+# units. This example leaves the cap unset. Add it in the policy you use.

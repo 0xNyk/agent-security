@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# Acceptance tests for the Solana pre-sign check.
+# Synthetic fixtures only. The mock RPC binds to 127.0.0.1; nothing here dials
+# a public cluster. Usage: bash tests/test-solana-presign.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHK="$ROOT/scripts/check-solana-tx.sh"
+FIX="$ROOT/tests/solana_presign_fixtures.py"
+MOCK="$ROOT/tests/solana_presign_mock.py"
+FAILURES=0
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/solana-presign.XXXXXX")"
+MOCK_PID=""
+export PYTHONDONTWRITEBYTECODE=1
+
+cleanup() {
+  if [[ -n "${MOCK_PID:-}" ]]; then
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+  fi
+  if [[ -d "$TMP/rohome" ]]; then
+    chmod u+rwx "$TMP/rohome" 2>/dev/null || true
+  fi
+  chmod -R u+rwx "$TMP" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+chmod +x "$CHK" 2>/dev/null || true
+
+LAST_OUT=""
+fx() { python3 -I "$FIX" "$1"; }
+
+stop_mock() {
+  if [[ -n "${MOCK_PID:-}" ]]; then
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+  fi
+}
+
+start_mock() { # scenario [hitfile]
+  stop_mock
+  local scenario="$1" hit="${2:-}" portfile
+  portfile="$TMP/mock.port"
+  rm -f "$portfile"
+  if [[ -n "$hit" ]]; then
+    python3 -I "$MOCK" "$scenario" "$portfile" "$hit" &
+  else
+    python3 -I "$MOCK" "$scenario" "$portfile" &
+  fi
+  MOCK_PID=$!
+  local _i
+  for _i in 1 2 3 4 5 6 7 8 9 10 20 21 22 23 24 25 26 27 28 29 30; do
+    if [[ -s "$portfile" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ ! -s "$portfile" ]]; then
+    echo "  XX  mock did not start ($scenario)"
+    FAILURES=$((FAILURES + 1))
+    MOCK_URL=""
+    return
+  fi
+  MOCK_URL="http://127.0.0.1:$(cat "$portfile")"
+}
+
+write_policy() { # path cap on_unknown simulation extra
+  local path="$1" cap="$2" unknown="$3" sim="$4" extra="${5:-}"
+  cat >"$path" <<EOF
+signer = $SIGNER
+max_outflow_lamports = $cap
+on_unknown = $unknown
+simulation = $sim
+allowed_programs = 11111111111111111111111111111111
+$extra
+EOF
+}
+
+run_check() { # label expected -- args
+  local label="$1" expect="$2"
+  shift 2
+  local out code=0
+  set +e
+  out=$(bash "$CHK" "$@" 2>&1)
+  code=$?
+  set -e
+  LAST_OUT="$out"
+  if [[ "$code" -eq "$expect" ]]; then
+    echo "  ok  $label (exit $code)"
+  else
+    echo "  XX  $label — expected exit $expect got $code"
+    printf '%s\n' "$out" | tail -20
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+expect_in() {
+  if grep -qF -- "$2" <<<"$LAST_OUT"; then
+    echo "  ok  $1"
+  else
+    echo "  XX  $1 — output lacks: $2"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+expect_not() {
+  if grep -qF -- "$2" <<<"$LAST_OUT"; then
+    echo "  XX  $1 — output unexpectedly contains: $2"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "  ok  $1"
+  fi
+}
+
+json_assert() { # label, python snippet using variable d
+  local label="$1" snippet="$2"
+  if python3 -I -c 'import json,sys; d=json.load(sys.stdin); '"$snippet" <<<"$LAST_OUT"; then
+    echo "  ok  $label"
+  else
+    echo "  XX  $label"
+    printf '%s\n' "$LAST_OUT" | tail -20
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+SIGNER="$(fx signer)"
+TOKEN_LINE="allowed_programs = TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+
+echo "agent-security test-solana-presign — synthetic fixtures"
+echo "---"
+
+# 1. SOL transfer at the cap, allowed program -> ALLOW, and a not-checked list.
+write_policy "$TMP/p1.txt" 5000 REVIEW off
+TX="$(fx sol-at-cap)"
+run_check "1 at-cap ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "1 verdict ALLOW" "ALLOW"
+expect_in "1 not checked header" "not checked:"
+expect_not "1 no P7" "P7"
+run_check "1 json ALLOW" 0 --json --policy "$TMP/p1.txt" --tx "$TX"
+json_assert "1 json not_checked" 'assert isinstance(d["not_checked"], list) and len(d["not_checked"]) >= 1'
+json_assert "1 json lamports at cap" 'assert d["outflow"]["lamports"] == 5000 and d["verdict"] == "ALLOW"'
+run_check "1 example policy ALLOW" 0 --policy "$ROOT/solana-presign/policy.example" --tx "$TX"
+expect_in "1 example ALLOW" "ALLOW"
+
+# 2. Same shape over the cap -> BLOCK P7. CreateAccount lamports count too.
+TX="$(fx sol-over)"
+run_check "2 over-cap BLOCK" 2 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "2 reason P7" "P7"
+expect_not "2 neighbour is not the at-cap case" "sol outflow 5000 "
+TX="$(fx create-over)"
+run_check "2b create-account BLOCK" 2 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "2b P7" "P7"
+
+# 3. Program not on the allowlist. Default REVIEW, on_unknown BLOCK.
+TX="$(fx unknown-program)"
+run_check "3 unknown REVIEW" 1 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "3 reason P1" "P1"
+write_policy "$TMP/p3.txt" 5000 BLOCK off
+run_check "3 unknown BLOCK" 2 --policy "$TMP/p3.txt" --tx "$TX"
+expect_in "3 block P1" "P1"
+TX="$(fx sol-at-cap)"
+run_check "3 clean neighbour ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "3 clean has no P1" "P1"
+
+# 4. System assign of the signer -> BLOCK P2. Assign of someone else does not.
+TX="$(fx assign-signer)"
+run_check "4 assign signer BLOCK" 2 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "4 reason P2" "P2"
+TX="$(fx assign-other)"
+run_check "4 clean assign other ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "4 clean has no P2" "P2"
+
+# 5. SetAuthority away from the signer -> BLOCK P3. Setting it to the signer does not.
+write_policy "$TMP/ptoken.txt" 5000 REVIEW off "$TOKEN_LINE"
+TX="$(fx set-authority-away)"
+run_check "5 set-authority BLOCK" 2 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_in "5 reason P3" "P3"
+TX="$(fx set-authority-self)"
+run_check "5 clean set-authority self ALLOW" 0 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_not "5 clean has no P3" "P3"
+
+# 6. Approve delegate -> REVIEW P4. A token transfer and a zero approve do not.
+TX="$(fx approve)"
+run_check "6 approve REVIEW" 1 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_in "6 reason P4" "P4"
+TX="$(fx token-transfer)"
+run_check "6 clean token transfer ALLOW" 0 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_not "6 clean has no P4" "P4"
+TX="$(fx approve-zero)"
+run_check "6 zero approve ALLOW" 0 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_not "6 zero has no P4" "P4"
+
+# 7. CloseAccount to a third party -> REVIEW P5. Closing to the signer does not.
+TX="$(fx close-other)"
+run_check "7 close other REVIEW" 1 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_in "7 reason P5" "P5"
+TX="$(fx close-signer)"
+run_check "7 clean close signer ALLOW" 0 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_not "7 clean has no P5" "P5"
+
+# 8. Durable nonce advance -> REVIEW P6. A plain transfer does not.
+TX="$(fx nonce)"
+run_check "8 nonce REVIEW" 1 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "8 reason P6" "P6"
+TX="$(fx sol-at-cap)"
+run_check "8 clean transfer ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "8 clean has no P6" "P6"
+
+# 9. Garbage base64 and truncated bytes -> BLOCK P8.
+run_check "9 garbage BLOCK" 2 --policy "$TMP/p1.txt" --tx '!!!!'
+expect_in "9 garbage P8" "P8"
+TX="$(fx truncated)"
+run_check "9 truncated BLOCK" 2 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "9 truncated P8" "P8"
+expect_in "9 undecodable" "undecodable"
+
+# 10. v0 lookup with simulation off -> at least REVIEW, phrase in not-checked.
+#     v0 with no lookup is the clean neighbour.
+TX="$(fx v0-lookup)"
+run_check "10 lookup REVIEW" 1 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "10 lookup phrase" "lookup tables not resolved"
+TX="$(fx v0-plain)"
+run_check "10 clean v0 ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "10 clean v0 resolved" "lookup tables not resolved"
+
+# 11. Simulation sees an inner outflow the static total does not.
+TX="$(fx sol-small)"
+run_check "11 static under cap ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "11 static no P7" "P7"
+write_policy "$TMP/psim.txt" 5000 REVIEW required
+start_mock over-cap
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "11 sim over cap BLOCK" 2 --policy "$TMP/psim.txt" --rpc "$MOCK_URL" --json --tx "$TX"
+  json_assert "11 delta not the explicit transfer" 'assert d["verdict"]=="BLOCK" and d["outflow"]["lamports"]==100000 and d["outflow"]["lamports_source"]=="simulation"'
+  expect_in "11 reason P7" "P7"
+fi
+stop_mock
+
+# 5b. SetAuthority that exists only as a parsed inner instruction.
+write_policy "$TMP/psim-token.txt" 1000000 REVIEW required "$TOKEN_LINE"
+start_mock set-authority
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "5b inner set-authority BLOCK" 2 --policy "$TMP/psim-token.txt" --rpc "$MOCK_URL" --tx "$TX"
+  expect_in "5b reason P3" "P3"
+fi
+stop_mock
+run_check "5b static neighbour ALLOW" 0 --policy "$TMP/ptoken.txt" --tx "$TX"
+expect_not "5b static no P3" "P3"
+
+# 10b. Resolved lookup (loaded addresses, and a raw table account) is not forced to REVIEW.
+write_policy "$TMP/palt.txt" 1000000 REVIEW required
+TX="$(fx v0-lookup)"
+start_mock alt-resolved
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "10b loaded addresses ALLOW" 0 --policy "$TMP/palt.txt" --rpc "$MOCK_URL" --tx "$TX"
+  expect_not "10b phrase gone" "lookup tables not resolved"
+fi
+stop_mock
+start_mock alt-account
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "10c table account ALLOW" 0 --policy "$TMP/palt.txt" --rpc "$MOCK_URL" --tx "$TX"
+  expect_not "10c phrase gone" "lookup tables not resolved"
+fi
+stop_mock
+start_mock alt-missing
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "10d unresolved table REVIEW" 1 --policy "$TMP/palt.txt" --rpc "$MOCK_URL" --tx "$TX"
+  expect_in "10d phrase" "lookup tables not resolved"
+  expect_not "10d not a transport failure" "P9"
+fi
+stop_mock
+
+# 12. simulation required and the RPC is unreachable -> REVIEW P9, never ALLOW.
+#     optional failure keeps the static ALLOW. required with no URL is the same P9.
+TX="$(fx sol-at-cap)"
+write_policy "$TMP/preq.txt" 5000 REVIEW required
+CLOSED="http://127.0.0.1:1"
+run_check "12 required unreachable REVIEW" 1 --policy "$TMP/preq.txt" --rpc "$CLOSED" --tx "$TX"
+expect_in "12 reason P9" "P9"
+expect_in "12 phrase" "simulation unavailable"
+run_check "12 required no url REVIEW" 1 --policy "$TMP/preq.txt" --tx "$TX"
+expect_in "12 no url P9" "P9"
+write_policy "$TMP/popt.txt" 5000 REVIEW optional
+run_check "12 optional unreachable ALLOW" 0 --policy "$TMP/popt.txt" --rpc "$CLOSED" --tx "$TX"
+expect_in "12 optional phrase" "simulation unavailable"
+expect_not "12 optional is not P9" "P9"
+
+# 13. Every verdict carries a not-checked list, including ALLOW.
+#     1 already covered ALLOW. REVIEW and BLOCK here, plus the P8 result.
+run_check "13 review json" 1 --json --policy "$TMP/p1.txt" --tx "$(fx nonce)"
+json_assert "13 review list" 'assert d["verdict"]=="REVIEW" and isinstance(d["not_checked"], list) and len(d["not_checked"])>=1'
+run_check "13 block json" 2 --json --policy "$TMP/p1.txt" --tx "$(fx sol-over)"
+json_assert "13 block list" 'assert d["verdict"]=="BLOCK" and isinstance(d["not_checked"], list) and len(d["not_checked"])>=1'
+run_check "13 undecodable json" 2 --json --policy "$TMP/p1.txt" --tx '!!!!'
+json_assert "13 P8 list" 'assert d["verdict"]=="BLOCK" and any("decoded" in item or "safe" in item for item in d["not_checked"])'
+
+# 14. Static mode does not dial, even if an RPC URL is sitting in the environment
+#     and on the command line. The source also has no endpoint literal.
+TX="$(fx sol-at-cap)"
+HIT="$TMP/hits"
+start_mock sink "$HIT"
+if [[ -n "${MOCK_URL:-}" ]]; then
+  run_check "14 env url ignored" 0 --policy "$TMP/p1.txt" --tx "$TX"
+  SOLANA_RPC_URL="$MOCK_URL" run_check "14 env set still ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+  run_check "14 flag ignored when off" 0 --policy "$TMP/p1.txt" --rpc "$MOCK_URL" --tx "$TX"
+  if [[ -s "$HIT" ]]; then
+    echo "  XX  14 static mode contacted the RPC"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "  ok  14 no connection"
+  fi
+fi
+stop_mock
+if grep -nE 'https?://|mainnet-beta|helius|quiknode|alchemy\.com' \
+  "$ROOT/solana-presign/check_tx.py" \
+  "$ROOT/scripts/check-solana-tx.sh" \
+  "$ROOT/solana-presign/policy.example" \
+  "$ROOT/solana-presign/README.md" >/dev/null 2>&1; then
+  echo "  XX  14 endpoint literal in the checker"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "  ok  14 no endpoint literal"
+fi
+
+# 15. The check does not read a keypair. An unreadable home must still ALLOW.
+RO="$TMP/rohome"
+mkdir -p "$RO/.config/solana"
+printf '[]\n' >"$RO/.config/solana/id.json"
+# Mode 000 from the leaves inward. chmod -R 000 locks the directory before it
+# can finish walking, and then even the owner cannot list it.
+chmod 000 "$RO/.config/solana/id.json" "$RO/.config/solana" "$RO/.config" "$RO"
+code=0
+out=""
+set +e
+out=$(HOME="$RO" XDG_CONFIG_HOME="$RO" SOLANA_KEYPAIR="$RO/.config/solana/id.json" \
+  bash "$CHK" --quiet --policy "$TMP/p1.txt" --tx "$TX" 2>&1)
+code=$?
+set -e
+chmod u+rwx "$RO" || true
+chmod -R u+rwx "$RO" || true
+if [[ "$code" -eq 0 && "$out" == "ALLOW" ]]; then
+  echo "  ok  15 locked home ALLOW"
+else
+  echo "  XX  15 locked home — exit $code out=$out"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# Usage and quiet mode.
+run_check "usage missing policy" 3
+run_check "quiet ALLOW" 0 --quiet --policy "$TMP/p1.txt" --tx "$(fx sol-at-cap)"
+if [[ "$LAST_OUT" == "ALLOW" ]]; then
+  echo "  ok  quiet word only"
+else
+  echo "  XX  quiet word only — got $LAST_OUT"
+  FAILURES=$((FAILURES + 1))
+fi
+
+echo "---"
+if [[ "$FAILURES" -eq 0 ]]; then
+  echo "ALL PASS"
+  exit 0
+fi
+echo "FAILURES: $FAILURES"
+exit 1

@@ -1,0 +1,4 @@
+# Public USDC mint (Circle) assigned on max_outflow_tokens in the first
+# commit of the pre-sign check. It is a public mint address, not a credential.
+# That assignment was removed; this fingerprint covers the commit that still has it.
+3b877d6765a032bfafc8e760297a4595905e8843:solana-presign/policy.example:generic-api-key:27

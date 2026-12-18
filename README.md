@@ -41,13 +41,14 @@ scripts/runtime-audit.sh
 scripts/ioc-sweep.sh
 ```
 
-The core scripts require Bash and Git. Python 3 handles invisible-Unicode checks, hook parsing, and installer JSON edits.
+The core scripts require Bash and Git. Python 3 handles invisible-Unicode checks, hook parsing, installer JSON edits, and the Solana pre-sign check.
 
-## Eight controls, one boundary
+## Nine controls, one boundary
 
 | Control | Run it when | Decision |
 |---|---|---|
 | [`check-url`](SKILL.md#check-url--safe-research--pre-fetch-egress-discipline) | An agent is about to fetch a URL, open a page, or download a file. | Returns `ALLOW`, `REVIEW`, or `BLOCK` from URL shape alone; the optional PreToolUse hook enforces it. |
+| [`check-solana-tx`](SKILL.md#check-solana-tx--pre-sign-policy-check) | An agent is about to sign a serialized Solana transaction. | Returns `ALLOW`, `REVIEW`, or `BLOCK` from a policy file you own. Static mode is offline. Simulation dials only an RPC URL you pass. |
 | [`scan`](SKILL.md#scan--leak--dropper-gate) | You are about to publish or push a repository. | Blocks credential shapes, private context, invisible Unicode, and same-file decode-to-exec patterns. |
 | [`vet`](SKILL.md#vet--vet-inbound-third-party-code-before-adoption) | You cloned code but have not installed or executed it. | Returns `ADOPT`, `REVIEW`, or `REJECT`; never runs the candidate. |
 | [`scan-content`](SKILL.md#scan-content--untrusted-content-tripwire-known-patterns-only) | An agent is about to read fetched, pasted, tool, or MCP output. | Flags known instruction-override, exfiltration, credential-solicitation, and covert-action shapes. |
@@ -74,6 +75,7 @@ flowchart LR
     runtime -. sees what no gate does .-> host
     disk[(This disk)] --> ioc[ioc]
     ioc -. matches published indicators .-> disk
+    soltx[Solana transaction] --> presign[check-solana-tx]
 ```
 
 ## Protect destructive GitHub operations
@@ -102,6 +104,19 @@ scripts/research-egress-install.sh --status
 `BLOCK` is always denied — executables, archives, `file:`/`javascript:`/`data:` schemes, credentials in the URL, loopback hosts. `REVIEW` is denied unless the operator sets `RESEARCH_URL_OK` to the exact URL, which covers PDFs, plain HTTP, IP literals, punycode hosts, shorteners, and file lockers. Restart agent sessions after installing.
 
 The hook is the mechanical half. The behavioural half — prefer primary sources, cap fetches per question, do not spray-click search results — is a discipline described in [safe research](references/safe-research.md), and no hook enforces it.
+
+## Check a Solana transaction before it is signed
+
+`scripts/check-solana-tx.sh` reads one serialized transaction (legacy or v0, base64) and a policy file you own. It returns `ALLOW`, `REVIEW`, or `BLOCK` with the same exit codes as `check-url.sh`. Copy `solana-presign/policy.example`, set `signer` to the wallet that is about to sign, and keep `simulation = off` unless you also pass an RPC URL:
+
+```sh
+scripts/check-solana-tx.sh --policy my-policy.txt --tx-file unsigned.b64
+scripts/check-solana-tx.sh --json --policy my-policy.txt --tx 'BASE64...'
+```
+
+Static mode makes no network call. It allowlists programs, blocks a system assign of the signer and a token authority change away from the signer, and raises delegate approvals, third-party rent closes, durable-nonce advances, unknown programs, and over-cap outflows. The lamport total is a lower bound: explicit debits only, no fee, no inner instructions. Simulation runs only when the policy sets `simulation` to `optional` or `required` and an RPC URL is supplied with `--rpc`, `SOLANA_RPC_URL`, or the policy's `rpc_url`. Nothing in this repository is an endpoint. `required` stays at least REVIEW when that call cannot be made. `ALLOW` means the configured rules did not fire.
+
+The policy format, the rule list, and the limits are in [solana-presign/README.md](solana-presign/README.md).
 
 ## Watch the machine, not just the gates
 
@@ -135,6 +150,7 @@ These tools are Tier 1 tripwires: early, deterministic, and explainable. They do
 - `check-url` reads URL strings, not reputation. A compromised well-known domain still returns `ALLOW`, and the hook only covers the tools its matcher names.
 - `runtime` reads command lines, not memory. An implant that execs from a file, rewrites its `argv`, or sleeps between beacons does not appear. Scheduling changes how often it looks, never how deeply.
 - `ioc` matches names, paths, versions, and shapes from public reporting. A renamed payload or a compromise published after the indicator list was last updated walks past it. It reports every Action you use by tag so you can pin them, because only a full-SHA pin protects you from the next tag repoint.
+- `check-solana-tx` sees the instructions it knows how to decode, plus balance deltas when you opt into simulation. It does not see every account the signer controls, Token-2022 extensions, or the state the transaction will land in. `ALLOW` is not a proof the transaction is safe.
 
 The [coverage matrix and bypass table](references/coverage-and-limits.md) state what each detector sees, misses, and delegates to a stronger control.
 
