@@ -26,3 +26,9 @@ allowed_programs = ComputeBudget111111111111111111111111111111
 # Optional per-mint cap, repeatable. On its own line, name one mint and a raw
 # amount. A six-decimal stablecoin cap of one whole token is 1000000 base
 # units. This example leaves the cap unset. Add it in the policy you use.
+
+# Optional hardening keys (uncomment to enable):
+# on_durable_nonce = BLOCK
+# max_priority_fee_lamports = 500000
+# max_jito_tip_lamports = 1000000
+# allowed_recipients = 29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2

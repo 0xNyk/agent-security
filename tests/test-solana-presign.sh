@@ -358,6 +358,92 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# 16. P10 AuthorizeNonceAccount away from signer -> BLOCK; to signer -> ALLOW.
+TX="$(fx authorize-nonce-away)"
+run_check "16 authorize-nonce away BLOCK" 2 --policy "$TMP/p1.txt" --tx "$TX"
+expect_in "16 reason P10" "P10"
+TX="$(fx authorize-nonce-self)"
+run_check "16 authorize-nonce self ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX"
+expect_not "16 self has no P10" "P10"
+
+# 17. P11 Stake Authorize / AuthorizeChecked away -> BLOCK; self -> ALLOW; Withdraw to other -> REVIEW.
+STAKE_LINE="allowed_programs = Stake11111111111111111111111111111111111111"
+write_policy "$TMP/pstake.txt" 5000 REVIEW off "$STAKE_LINE"
+TX="$(fx stake-authorize-away)"
+run_check "17 stake authorize away BLOCK" 2 --policy "$TMP/pstake.txt" --tx "$TX"
+expect_in "17 reason P11" "P11"
+TX="$(fx stake-authorize-checked-away)"
+run_check "17 stake authorize-checked away BLOCK" 2 --policy "$TMP/pstake.txt" --tx "$TX"
+expect_in "17 checked reason P11" "P11"
+TX="$(fx stake-authorize-self)"
+run_check "17 stake authorize self ALLOW" 0 --policy "$TMP/pstake.txt" --tx "$TX"
+expect_not "17 self no P11" "P11"
+TX="$(fx stake-withdraw-other)"
+run_check "17 stake withdraw other REVIEW" 1 --policy "$TMP/pstake.txt" --tx "$TX"
+expect_in "17 withdraw other P11" "P11"
+TX="$(fx stake-withdraw-self)"
+run_check "17 stake withdraw self ALLOW" 0 --policy "$TMP/pstake.txt" --tx "$TX"
+
+# 18. P12 BPF Upgradeable Loader Upgrade / SetAuthority / Close -> BLOCK even if allowlisted.
+BPF_LINE="allowed_programs = BPFLoaderUpgradeab1e11111111111111111111111"
+write_policy "$TMP/pbpf.txt" 5000 REVIEW off "$BPF_LINE"
+TX="$(fx bpf-upgrade)"
+run_check "18 bpf upgrade BLOCK" 2 --policy "$TMP/pbpf.txt" --tx "$TX"
+expect_in "18 upgrade P12" "P12"
+TX="$(fx bpf-set-authority)"
+run_check "18 bpf set-authority BLOCK" 2 --policy "$TMP/pbpf.txt" --tx "$TX"
+expect_in "18 set-authority P12" "P12"
+TX="$(fx bpf-close)"
+run_check "18 bpf close BLOCK" 2 --policy "$TMP/pbpf.txt" --tx "$TX"
+expect_in "18 close P12" "P12"
+
+# 19. P13 Token-2022 PermanentDelegate & TransferHook -> BLOCK; TransferFee -> REVIEW.
+T22_LINE="allowed_programs = TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+write_policy "$TMP/pt22.txt" 5000 REVIEW off "$T22_LINE"
+TX="$(fx token2022-permanent-delegate)"
+run_check "19 token2022 permanent delegate BLOCK" 2 --policy "$TMP/pt22.txt" --tx "$TX"
+expect_in "19 permanent delegate P13" "P13"
+TX="$(fx token2022-transfer-hook)"
+run_check "19 token2022 transfer hook BLOCK" 2 --policy "$TMP/pt22.txt" --tx "$TX"
+expect_in "19 transfer hook P13" "P13"
+TX="$(fx token2022-transfer-fee)"
+run_check "19 token2022 transfer fee REVIEW" 1 --policy "$TMP/pt22.txt" --tx "$TX"
+expect_in "19 transfer fee P13" "P13"
+
+# 20. P14 ComputeBudget priority fee drain & Jito tip cap.
+CB_LINE="allowed_programs = ComputeBudget111111111111111111111111111111"
+write_policy "$TMP/pcb.txt" 5000 REVIEW off "$CB_LINE
+max_priority_fee_lamports = 1000"
+TX="$(fx compute-budget-drain)"
+run_check "20 compute budget drain BLOCK" 2 --policy "$TMP/pcb.txt" --tx "$TX"
+expect_in "20 drain P14" "P14"
+TX="$(fx compute-budget-normal)"
+run_check "20 compute budget normal ALLOW" 0 --policy "$TMP/pcb.txt" --tx "$TX"
+expect_not "20 normal no P14" "P14"
+
+write_policy "$TMP/pjito.txt" 10000 REVIEW off "max_jito_tip_lamports = 1000"
+TX="$(fx jito-tip-5000)"
+run_check "20b jito tip over cap BLOCK" 2 --policy "$TMP/pjito.txt" --tx "$TX"
+expect_in "20b jito tip P14" "P14"
+write_policy "$TMP/pjito-ok.txt" 10000 REVIEW off "max_jito_tip_lamports = 5000"
+run_check "20b jito tip at cap ALLOW" 0 --policy "$TMP/pjito-ok.txt" --tx "$TX"
+
+# 21. P6 on_durable_nonce = BLOCK.
+write_policy "$TMP/pnonce.txt" 5000 REVIEW off "on_durable_nonce = BLOCK"
+TX="$(fx nonce)"
+run_check "21 durable nonce BLOCK policy" 2 --policy "$TMP/pnonce.txt" --tx "$TX"
+expect_in "21 reason P6" "P6"
+
+# 22. P15 allowed_recipients allowlist.
+OTHER_ADDR="$(fx other)"
+write_policy "$TMP/precip-block.txt" 5000 REVIEW off "allowed_recipients = $SIGNER"
+TX="$(fx sol-at-cap)"
+run_check "22 recipient not allowlisted BLOCK" 2 --policy "$TMP/precip-block.txt" --tx "$TX"
+expect_in "22 reason P15" "P15"
+write_policy "$TMP/precip-ok.txt" 5000 REVIEW off "allowed_recipients = $OTHER_ADDR"
+run_check "22 recipient allowlisted ALLOW" 0 --policy "$TMP/precip-ok.txt" --tx "$TX"
+expect_not "22 allowlisted no P15" "P15"
+
 echo "---"
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "ALL PASS"

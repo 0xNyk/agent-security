@@ -5,6 +5,15 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-19
+
+- **solana-presign: P10–P15 and P6 hardening.** BLOCK on `System::AuthorizeNonceAccount` moving nonce authority away from the signer (P10); Stake `Authorize*` takeovers BLOCK, `Withdraw` to a non-signer and `SetLockup*` REVIEW (P11); BPF Upgradeable Loader `Upgrade`, `SetAuthority*` and `Close` BLOCK (P12); Token-2022 `InitializePermanentDelegate` and `TransferHook` BLOCK, mint-close authority, transfer-fee, confidential-transfer and CPI-guard REVIEW (P13); priority-fee and Jito tip drain caps via `max_priority_fee_lamports` / `max_jito_tip_lamports` (P14); optional `allowed_recipients` allowlist (P15); configurable `on_durable_nonce = BLOCK` (P6).
+- **tx-guard: active hard block for signing.** `scripts/tx-guard-install.sh` installs PATH shims (`scripts/tx-guard/tx-shim.sh`) for `solana`, `spl-token`, `anchor`, `cast` and `forge`, plus an optional fail-closed Claude Code `PreToolUse` hook (`scripts/tx-guard/pretool-hook.sh`) that blocks absolute-path CLIs, compound pipelines, raw JSON-RPC `sendTransaction` / `eth_sendRawTransaction` / `eth_sign` / `eth_signTypedData_v4`, and keypair reads. Tier-1 `TX_SIGN_OK=<op>` for normal value-moving ops; Tier-2 single-use `CONFIRM-SIGN` for irreversible authority, upgrade and keypair ops.
+- **scan-content: `WALLET_COERCE` (CRITICAL).** Negation-aware detection of content that coerces an agent into signing, exporting keys or draining wallets.
+- **vet-incoming: section 6d.** Wallet and keypair access checks for incoming repos and skills.
+- **docs:** `references/blockchain-signing-security.md` threat reference (2025–2026 incidents).
+- **tests:** `tests/test-tx-guard.sh` (35 assertions).
+
 ## 0.4.0 — 2026-12-19
 
 - **scan-content: fewer false positives, new 2026 classes.** Word-bounded, negation-aware EXFIL; GitHub @+ZWSP mention exempt; Unicode Tag smuggling with decoded preview; new MCP_POISON, HIDDEN_COMMENT and OBFUSCATED_PAYLOAD classes.

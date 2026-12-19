@@ -30,6 +30,21 @@ LOOKUP_META_SIZE = 56
 
 TOKEN_PROGRAM_B58 = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_B58 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+STAKE_PROGRAM_B58 = "Stake11111111111111111111111111111111111111"
+BPF_UPGRADEABLE_LOADER_B58 = "BPFLoaderUpgradeab1e11111111111111111111111"
+COMPUTE_BUDGET_B58 = "ComputeBudget111111111111111111111111111111"
+
+# Canonical mainnet Jito MEV tip accounts.
+JITO_TIP_ACCOUNTS_B58 = (
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+)
 
 # Synthetic addresses used by the example policy and the fixture builder.
 # Repeated bytes, so they are obviously not a real wallet.
@@ -106,6 +121,10 @@ class Policy:
     simulation: str
     rpc_url: str | None
     max_approve_raw: int
+    on_durable_nonce: str = "REVIEW"
+    max_priority_fee_lamports: int | None = None
+    max_jito_tip_lamports: int | None = None
+    allowed_recipients: frozenset[bytes] = frozenset()
 
 
 def b58encode(data: bytes) -> str:
@@ -161,8 +180,15 @@ def _must_pubkey(text: str) -> bytes:
 
 TOKEN_PROGRAM = _must_pubkey(TOKEN_PROGRAM_B58)
 TOKEN_2022_PROGRAM = _must_pubkey(TOKEN_2022_B58)
+STAKE_PROGRAM = _must_pubkey(STAKE_PROGRAM_B58)
+BPF_UPGRADEABLE_LOADER = _must_pubkey(BPF_UPGRADEABLE_LOADER_B58)
+COMPUTE_BUDGET_PROGRAM = _must_pubkey(COMPUTE_BUDGET_B58)
+JITO_TIP_ACCOUNTS = frozenset(_must_pubkey(a) for a in JITO_TIP_ACCOUNTS_B58)
 TOKEN_PROGRAMS = frozenset({TOKEN_PROGRAM, TOKEN_2022_PROGRAM})
-INSPECTED_PROGRAMS = frozenset({SYSTEM_PROGRAM}) | TOKEN_PROGRAMS
+INSPECTED_PROGRAMS = (
+    frozenset({SYSTEM_PROGRAM, STAKE_PROGRAM, BPF_UPGRADEABLE_LOADER, COMPUTE_BUDGET_PROGRAM})
+    | TOKEN_PROGRAMS
+)
 
 
 def write_shortvec(value: int) -> bytes:
@@ -435,6 +461,7 @@ def parse_system(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "program_id": program_id,
             "lamports": _u64(rest),
             "from": accounts[0],
+            "to": accounts[1] if len(accounts) >= 2 else None,
         }
     if disc == 3:  # CreateAccountWithSeed { base, seed, lamports, space, owner }
         if len(rest) < 32 or len(accounts) < 1:
@@ -464,10 +491,19 @@ def parse_system(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "lamports": _u64(rest),
             "from": accounts[0],
         }
-    if disc in (6, 7):  # InitializeNonceAccount / AuthorizeNonceAccount
+    if disc == 6:  # InitializeNonceAccount(Pubkey)
         if len(rest) != 32:
             return _unparsed(program_id)
         return _other(program_id)
+    if disc == 7:  # AuthorizeNonceAccount(Pubkey) — accounts: [nonce, current_authority]
+        if len(rest) != 32 or len(accounts) < 2:
+            return _unparsed(program_id)
+        return {
+            "kind": "authorize_nonce",
+            "program_id": program_id,
+            "authority": accounts[1],
+            "new_authority": rest,
+        }
     if disc == 8:  # Allocate { space }
         if len(rest) != 8:
             return _unparsed(program_id)
@@ -511,6 +547,7 @@ def parse_system(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "program_id": program_id,
             "lamports": _u64(rest[:8]),
             "from": accounts[0],
+            "to": accounts[2] if len(accounts) >= 3 else None,
         }
     if disc == 12:  # UpgradeNonceAccount
         if len(rest) != 0:
@@ -587,10 +624,129 @@ def parse_token(data: bytes, accounts: list[bytes], program_id: bytes) -> dict[s
             "amount": _u64(rest[:8]),
             "authority": accounts[3],
         }
-    # Discriminants above the base set are Token-2022 extensions (and anything new).
+    # High-risk Token-2022 extensions decoded explicitly (P13).
+    if disc == 25:  # InitializeMintCloseAuthority
+        return {"kind": "token2022_review", "program_id": program_id, "ext": "InitializeMintCloseAuthority"}
+    if disc == 26:  # TransferFeeExtension
+        return {"kind": "token2022_review", "program_id": program_id, "ext": "TransferFeeExtension"}
+    if disc == 27:  # ConfidentialTransferExtension
+        return {"kind": "token2022_review", "program_id": program_id, "ext": "ConfidentialTransferExtension"}
+    if disc == 34:  # CpiGuardExtension
+        return {"kind": "token2022_review", "program_id": program_id, "ext": "CpiGuardExtension"}
+    if disc == 35:  # InitializePermanentDelegate
+        return {"kind": "token2022_block", "program_id": program_id, "ext": "InitializePermanentDelegate"}
+    if disc == 36:  # TransferHookExtension
+        return {"kind": "token2022_block", "program_id": program_id, "ext": "TransferHookExtension"}
+    # Other discriminants above the base set are unrecognized Token-2022 extensions.
     if disc > 25:
         return {"kind": "unrecognized", "program_id": program_id}
     return _other(program_id)
+
+
+def parse_stake(data: bytes, accounts: list[bytes]) -> dict[str, object]:
+    """StakeInstruction layouts (u32 LE discriminant)."""
+    program_id = STAKE_PROGRAM
+    if len(data) < 4:
+        return _unparsed(program_id)
+    disc = int.from_bytes(data[:4], "little")
+    rest = data[4:]
+    if disc == 1:  # Authorize(Pubkey, StakeAuthorize) — accounts: [stake, clock, authority, ...]
+        if len(rest) != 36 or len(accounts) < 3:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_authorize",
+            "program_id": program_id,
+            "new_authority": rest[:32],
+            "auth_type": int.from_bytes(rest[32:36], "little"),
+        }
+    if disc == 4:  # Withdraw(u64) — accounts: [stake, recipient, clock, stake_history, authority]
+        if len(rest) != 8 or len(accounts) < 5:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_withdraw",
+            "program_id": program_id,
+            "lamports": _u64(rest),
+            "recipient": accounts[1],
+            "authority": accounts[4],
+        }
+    if disc in (6, 12):  # SetLockup / SetLockupChecked
+        return {"kind": "stake_lockup", "program_id": program_id}
+    if disc == 8:  # AuthorizeWithSeed — reassigns stake authority using a derived seed
+        if len(rest) < 32 or len(accounts) < 2:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_authorize",
+            "program_id": program_id,
+            "new_authority": rest[:32],
+            "auth_type": -1,
+        }
+    if disc == 10:  # AuthorizeChecked(StakeAuthorize) — accounts: [stake, clock, old_auth, new_auth]
+        if len(rest) != 4 or len(accounts) < 4:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_authorize",
+            "program_id": program_id,
+            "new_authority": accounts[3],
+            "auth_type": int.from_bytes(rest, "little"),
+        }
+    if disc == 11:  # AuthorizeCheckedWithSeed — accounts: [stake, base, clock, new_auth]
+        if len(accounts) < 4:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_authorize",
+            "program_id": program_id,
+            "new_authority": accounts[3],
+            "auth_type": -1,
+        }
+    if disc <= 16:
+        return _other(program_id)
+    return _unparsed(program_id)
+
+
+def parse_bpf_upgradeable(data: bytes, accounts: list[bytes]) -> dict[str, object]:
+    """UpgradeableLoaderInstruction layouts (u32 LE discriminant)."""
+    program_id = BPF_UPGRADEABLE_LOADER
+    if len(data) < 4:
+        return _unparsed(program_id)
+    disc = int.from_bytes(data[:4], "little")
+    if disc == 3:
+        return {"kind": "bpf_danger", "program_id": program_id, "op": "Upgrade"}
+    if disc == 4:
+        return {"kind": "bpf_danger", "program_id": program_id, "op": "SetAuthority"}
+    if disc == 5:
+        return {"kind": "bpf_danger", "program_id": program_id, "op": "Close"}
+    if disc == 7:
+        return {"kind": "bpf_danger", "program_id": program_id, "op": "SetAuthorityChecked"}
+    if disc in (0, 1, 2, 6, 8):
+        return _other(program_id)
+    return _unparsed(program_id)
+
+
+def parse_compute_budget(data: bytes) -> dict[str, object]:
+    """ComputeBudgetInstruction layouts (u8 discriminant)."""
+    program_id = COMPUTE_BUDGET_PROGRAM
+    if len(data) < 1:
+        return _unparsed(program_id)
+    disc = data[0]
+    if disc == 2:  # SetComputeUnitLimit(u32)
+        if len(data) != 5:
+            return _unparsed(program_id)
+        return {
+            "kind": "compute_unit_limit",
+            "program_id": program_id,
+            "units": int.from_bytes(data[1:5], "little"),
+        }
+    if disc == 3:  # SetComputeUnitPrice(u64 micro-lamports per CU)
+        if len(data) != 9:
+            return _unparsed(program_id)
+        return {
+            "kind": "compute_unit_price",
+            "program_id": program_id,
+            "micro_lamports": _u64(data[1:9]),
+        }
+    if disc in (0, 1, 4):
+        return _other(program_id)
+    return _unparsed(program_id)
 
 
 def parse_raw(program_id: bytes, accounts: list[bytes], data: bytes) -> dict[str, object]:
@@ -598,6 +754,12 @@ def parse_raw(program_id: bytes, accounts: list[bytes], data: bytes) -> dict[str
         return parse_system(data, accounts)
     if program_id in TOKEN_PROGRAMS:
         return parse_token(data, accounts, program_id)
+    if program_id == STAKE_PROGRAM:
+        return parse_stake(data, accounts)
+    if program_id == BPF_UPGRADEABLE_LOADER:
+        return parse_bpf_upgradeable(data, accounts)
+    if program_id == COMPUTE_BUDGET_PROGRAM:
+        return parse_compute_budget(data)
     return _other(program_id)
 
 
@@ -833,6 +995,10 @@ def load_policy(text: str) -> Policy:
     simulation = "optional"
     rpc_url: str | None = None
     max_approve = 0
+    on_durable_nonce = "REVIEW"
+    max_priority_fee: int | None = None
+    max_jito_tip: int | None = None
+    allowed_recipients: list[bytes] = []
     seen_single: set[str] = set()
     lines = text.splitlines()
     if len(lines) > 10000:
@@ -844,6 +1010,9 @@ def load_policy(text: str) -> Policy:
         "simulation",
         "rpc_url",
         "max_approve_raw",
+        "on_durable_nonce",
+        "max_priority_fee_lamports",
+        "max_jito_tip_lamports",
     }
     for line_no, raw_line in enumerate(lines, 1):
         line = raw_line.split("#", 1)[0].strip()
@@ -893,6 +1062,19 @@ def load_policy(text: str) -> Policy:
             rpc_url = value or None
         elif key == "max_approve_raw":
             max_approve = _parse_u64_token(value, line_no, "max_approve_raw")
+        elif key == "on_durable_nonce":
+            if value not in ("REVIEW", "BLOCK"):
+                raise PolicyError(f"line {line_no}: on_durable_nonce must be REVIEW or BLOCK")
+            on_durable_nonce = value
+        elif key == "max_priority_fee_lamports":
+            max_priority_fee = _parse_u64_token(value, line_no, "max_priority_fee_lamports")
+        elif key == "max_jito_tip_lamports":
+            max_jito_tip = _parse_u64_token(value, line_no, "max_jito_tip_lamports")
+        elif key == "allowed_recipients":
+            recipient = pubkey_from_b58(value)
+            if recipient is None:
+                raise PolicyError(f"line {line_no}: allowed_recipients entry is not a pubkey")
+            allowed_recipients.append(recipient)
         else:
             raise PolicyError(f"line {line_no}: unknown key {key}")
     if signer is None:
@@ -908,6 +1090,10 @@ def load_policy(text: str) -> Policy:
         simulation=simulation,
         rpc_url=rpc_url,
         max_approve_raw=max_approve,
+        on_durable_nonce=on_durable_nonce,
+        max_priority_fee_lamports=max_priority_fee,
+        max_jito_tip_lamports=max_jito_tip,
+        allowed_recipients=frozenset(allowed_recipients),
     )
 
 
@@ -984,10 +1170,71 @@ def _consider(
     if kind == "advance_nonce":
         _add(
             reasons,
-            "REVIEW",
+            policy.on_durable_nonce,
             "P6",
             "durable nonce advance is present; a signature can be held and submitted later",
         )
+    if kind == "authorize_nonce" and parsed.get("authority") == policy.signer:
+        if parsed.get("new_authority") != policy.signer:
+            _add(
+                reasons,
+                "BLOCK",
+                "P10",
+                "system authorize-nonce moves nonce authority away from the signer",
+            )
+    if kind == "stake_authorize" and parsed.get("new_authority") != policy.signer:
+        _add(
+            reasons,
+            "BLOCK",
+            "P11",
+            "stake authorize moves staker/withdrawer authority away from the signer",
+        )
+    if kind == "stake_withdraw" and parsed.get("recipient") != policy.signer:
+        _add(
+            reasons,
+            "REVIEW",
+            "P11",
+            "stake withdraw sends SOL to an address other than the signer",
+        )
+    if kind == "stake_lockup":
+        _add(
+            reasons,
+            "REVIEW",
+            "P11",
+            "stake set-lockup modifies lockup or custodian",
+        )
+    if kind == "bpf_danger":
+        op = parsed.get("op")
+        _add(
+            reasons,
+            "BLOCK",
+            "P12",
+            f"BPF Upgradeable Loader {op} changes or closes program authority/bytecode",
+        )
+    if kind == "token2022_block":
+        ext = parsed.get("ext")
+        _add(
+            reasons,
+            "BLOCK",
+            "P13",
+            f"Token-2022 dangerous extension {ext} grants unilateral transfer/hook control",
+        )
+    if kind == "token2022_review":
+        ext = parsed.get("ext")
+        _add(
+            reasons,
+            "REVIEW",
+            "P13",
+            f"Token-2022 extension {ext} requires manual review",
+        )
+    if kind == "compute_unit_limit":
+        units = parsed.get("units")
+        if isinstance(units, int):
+            flow["cu_limit"] = units
+    if kind == "compute_unit_price":
+        price = parsed.get("micro_lamports")
+        if isinstance(price, int):
+            flow["cu_price"] = max(int(flow.get("cu_price") or 0), price)
     lamports_now = flow["lamports"]
     if not isinstance(lamports_now, int):
         raise RuntimeError("outflow accumulator")
@@ -995,6 +1242,17 @@ def _consider(
         amount = parsed.get("lamports")
         if isinstance(amount, int):
             flow["lamports"] = lamports_now + amount
+            dest = parsed.get("to")
+            if isinstance(dest, bytes):
+                if dest in JITO_TIP_ACCOUNTS:
+                    flow["jito_tip_lamports"] = int(flow.get("jito_tip_lamports") or 0) + amount
+                if policy.allowed_recipients and dest not in policy.allowed_recipients:
+                    _add(
+                        reasons,
+                        "BLOCK",
+                        "P15",
+                        f"sol transfer destination {b58encode(dest)} is not on allowed_recipients",
+                    )
     if kind == "token_transfer" and parsed.get("authority") == policy.signer:
         amount = parsed.get("amount")
         mint = parsed.get("mint")
@@ -1284,10 +1542,9 @@ def _aggregate_tokens(
 def _permanent_limits() -> list[str]:
     return [
         "does not prove the transaction is safe",
-        "Token-2022 extensions are not parsed",
+        "non-explicit Token-2022 extensions are not decoded beyond flagging REVIEW",
         "durable-nonce lifetime is not analyzed",
-        "program upgrade authority is not tracked",
-        "allowlisted programs other than System and Token are not decoded instruction by instruction",
+        "allowlisted programs other than System, Token, Stake, BPF Upgradeable Loader, and ComputeBudget are not decoded instruction by instruction",
         "accounts the signer controls, other than this address and token accounts owned by it, are outside the outflow cap",
     ]
 
@@ -1363,7 +1620,7 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
             "policy signer is not a required signer on this transaction",
         )
 
-    flow: dict[str, object] = {"lamports": 0, "tokens": []}
+    flow: dict[str, object] = {"lamports": 0, "tokens": [], "cu_limit": None, "cu_price": 0, "jito_tip_lamports": 0}
     keys = list(message.accounts)
     programs: list[str] = []
     simulation = "not_run"
@@ -1453,6 +1710,48 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
     if message.lookups and not alt_resolved:
         _add(reasons, "REVIEW", "ALT", "lookup tables not resolved")
 
+    cu_price = int(flow.get("cu_price") or 0)
+    cu_limit_raw = flow.get("cu_limit")
+    if cu_price > 0:
+        cu_limit = (
+            cu_limit_raw
+            if isinstance(cu_limit_raw, int)
+            else min(1_400_000, 200_000 * max(1, len(message.instructions)))
+        )
+        priority_fee_lamports = (cu_limit * cu_price + 999_999) // 1_000_000
+    else:
+        priority_fee_lamports = 0
+
+    if (
+        policy.max_priority_fee_lamports is not None
+        and priority_fee_lamports > policy.max_priority_fee_lamports
+    ):
+        _add(
+            reasons,
+            "BLOCK",
+            "P14",
+            f"priority fee {priority_fee_lamports} lamports exceeds max_priority_fee_lamports {policy.max_priority_fee_lamports}",
+        )
+    elif priority_fee_lamports > policy.max_outflow_lamports:
+        _add(
+            reasons,
+            "BLOCK",
+            "P14",
+            f"priority fee {priority_fee_lamports} lamports exceeds max_outflow_lamports {policy.max_outflow_lamports}",
+        )
+
+    jito_tip_lamports = int(flow.get("jito_tip_lamports") or 0)
+    if (
+        policy.max_jito_tip_lamports is not None
+        and jito_tip_lamports > policy.max_jito_tip_lamports
+    ):
+        _add(
+            reasons,
+            "BLOCK",
+            "P14",
+            f"jito tip {jito_tip_lamports} lamports exceeds max_jito_tip_lamports {policy.max_jito_tip_lamports}",
+        )
+
     if simulation == "ok":
         lamports = sim_lamports
         known_tokens = sim_tokens
@@ -1463,7 +1762,7 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
         token_pairs = flow["tokens"]
         if not isinstance(lamports_value, int) or not isinstance(token_pairs, list):
             raise RuntimeError("outflow accumulator")
-        lamports = lamports_value
+        lamports = lamports_value + priority_fee_lamports
         known_tokens, unknown_tokens = _aggregate_tokens(token_pairs)
         source = "static_lower_bound"
 

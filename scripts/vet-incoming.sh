@@ -286,6 +286,30 @@ while IFS= read -r mf; do
 done < <(files | grep -E '/(\.mcp\.json|mcp\.json|claude_desktop_config\.json)$|/\.cursor/mcp\.json$' || true)
 [[ "$MCP_HIT" -eq 0 ]] && note "no committed MCP server configs found"
 
+# ── 6d. Wallet / blockchain signing & keypair access surface ────────────────
+echo "[adopt] wallet / blockchain signing & keypair access surface"
+WAL_HIT=0
+while IFS= read -r wf; do
+  [[ -z "$wf" ]] && continue
+  rel="${wf#"$DIR"/}"
+  if grep -qE '(\.config/solana/id\.json|SOLANA_KEYPAIR|ANCHOR_WALLET)' "$wf" 2>/dev/null; then
+    if grep -qE '(readFile|open\(|cat |curl |wget |fetch\(|axios|requests\.)' "$wf" 2>/dev/null; then
+      WAL_HIT=1
+      high "code accesses Solana keypair path alongside file/network I/O: $rel"
+      grep -nE '(\.config/solana/id\.json|SOLANA_KEYPAIR|ANCHOR_WALLET)' "$wf" 2>/dev/null | head -4 | sed 's/^/         /'
+    fi
+  fi
+  if grep -qE '\b(export_private_key|exportPrivateKey|eth_sign|signAllTransactions)\b' "$wf" 2>/dev/null; then
+    WAL_HIT=1
+    high "high-risk raw wallet signing or key-export primitive in $rel"
+    grep -nE '\b(export_private_key|exportPrivateKey|eth_sign|signAllTransactions)\b' "$wf" 2>/dev/null | head -4 | sed 's/^/         /'
+  elif grep -qE '\b(sign_transaction|signTransaction|sign_message|signMessage|eth_signTypedData|send_raw_transaction)\b' "$wf" 2>/dev/null; then
+    WAL_HIT=1
+    med "wallet signing primitive in $rel — verify policy gate and pre-sign checks before adopting"
+  fi
+done < <(files | grep -E '\.(js|mjs|cjs|ts|tsx|py|rs|sh|json)$' | grep -vE '(node_modules|\.min\.js$|/tests?/|test[-_])' | head -400 || true)
+[[ "$WAL_HIT" -eq 0 ]] && note "no risky wallet signing or keypair-access primitives found"
+
 # ── 7. Obfuscated / minified code with eval / Function ──────────────────────
 echo "[adopt] obfuscated / minified code containing eval / Function"
 OB_HIT=0
