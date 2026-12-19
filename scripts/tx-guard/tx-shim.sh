@@ -241,11 +241,10 @@ consume_token() {
   [[ -f "$confirm_file" ]] || return 1
   until mkdir "$lockdir" 2>/dev/null; do
     tries=$((tries + 1))
-    if [[ "$tries" -gt 100 ]]; then
+    if [[ "$tries" -gt 200 ]]; then
+      # Never break another holder's lock: fail closed and tell the operator.
+      echo "tx-guard: confirmation lock busy ($lockdir); remove it if no tx-guard run is active." >&2
       return 1
-    fi
-    if [[ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
-      rmdir "$lockdir" 2>/dev/null || true
     fi
     sleep 0.05
   done
