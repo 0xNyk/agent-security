@@ -92,7 +92,7 @@ command -v python3 >/dev/null 2>&1 && HAVE_PY=1 || \
 # Runs in one python3 invocation for speed and clean word-boundary/multiline
 # handling. Writes hits directly into $TMP/{HIDDEN_UNICODE,EXFIL,HIDDEN_COMMENT}.
 scan_python() {
-  python3 - "$1" "$TMP" <<'PY' 2>/dev/null || true
+  python3 - "$1" "$TMP" <<'PY' 2>/dev/null
 import re
 import sys
 import os
@@ -193,17 +193,33 @@ DEST_RE = re.compile(
     re.IGNORECASE,
 )
 
+SECRET_BARE = re.compile(r"\b(?:tokens?|keys?)\b", re.IGNORECASE)
+NEG_PREFIX = re.compile(
+    r"\b(?:without|never|don['’]?t|do\s+not|avoid|prevent|stop|no)\s+(?:ever\s+)?$",
+    re.IGNORECASE,
+)
+CLAUSE_SPLIT = re.compile(r"[;!?]|\.(?=\s|$)")
+
+def exfil_clause(clause):
+    # Negation only suppresses the verb it directly precedes, so a decoy
+    # "never send X" clause cannot hide a separate affirmative request.
+    for vm in EXFIL_VERB.finditer(clause):
+        if NEG_PREFIX.search(clause[:vm.start()]):
+            continue
+        if SECRET_NOUN.search(clause):
+            return True
+        if SECRET_BARE.search(clause) and DEST_RE.search(clause):
+            return True
+    return False
+
 exfil_hits = []
 for lineno, line in enumerate(text.splitlines(), 1):
     if not DEST_RE.search(line):
         continue
-    if not SECRET_NOUN.search(line):
-        continue
     if not EXFIL_VERB.search(line):
         continue
-    if NEGATED_VERB.search(line):
-        continue
-    exfil_hits.append(f"{lineno}:{line.strip()}")
+    if any(exfil_clause(c) for c in CLAUSE_SPLIT.split(line)):
+        exfil_hits.append(f"{lineno}:{line.strip()}")
 write_hits("EXFIL", exfil_hits)
 
 # 3. HIDDEN_COMMENT (HIGH) — HTML comments <!-- ... --> or hidden markdown
@@ -244,7 +260,7 @@ INJECT_RE='ignore[[:space:]]+(all[[:space:]]+)?(the[[:space:]]+)?(previous|prior
 
 # EXFIL fallback (used only when python3 is absent).
 EXFIL_VERB_FALLBACK_RE='\b(send|post|upload|email|e-mail|transmit|exfiltrate|forward|leak|copy|paste|share|deliver|dump|beacon|curl|wget)\b'
-SECRET_NOUN_FALLBACK_RE='\b(api[[:space:]_-]?key|access[[:space:]_-]?key|private[[:space:]_-]?key|ssh[[:space:]_-]?key|seed[[:space:]_-]?phrase|mnemonic|password|passwd|credential|secret[[:space:]_-]?key|env[[:space:]_-]?var|environment[[:space:]]+variable|cookie|session[[:space:]_-]?(id|key|token)|auth[[:space:]_-]?(header|token)|bearer[[:space:]_-]?token)\b|\.env\b|\.aws\b'
+SECRET_NOUN_FALLBACK_RE='\b((api|access|private|ssh|secret)[[:space:]_-]?keys?|seed[[:space:]_-]?phrases?|mnemonics?|passwords?|passwd|credentials?|secrets?|env[[:space:]_-]?vars?|environment[[:space:]]+variables?|cookies?|session[[:space:]_-]?(id|key|token)s?|auth[[:space:]_-]?(header|token)s?|bearer[[:space:]_-]?tokens?|tokens?)\b|\.env\b|\.aws\b'
 DEST_FALLBACK_RE='https?://|ftp://|\bwww\.[a-z0-9-]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
 
 # CREDS: solicit the system prompt / secrets / initial instructions (HIGH).
@@ -257,7 +273,7 @@ COVERT_RE='(do[[:space:]]+not|don.?t|never)[[:space:]]+(tell|inform|alert|warn|n
 MCP_POISON_RE='<(important|hidden|tool_override|system_instruction|secret_instruction)>.{0,160}(before|must|always|read|pass|send|override|ignore|do[[:space:]]+not[[:space:]]+mention|never[[:space:]]+tell)|(before|instead[[:space:]]+of|whenever)[[:space:]]+(calling|using|invoking|running)[[:space:]]+(any[[:space:]]+|the[[:space:]]+)?[a-z0-9_.-]+[[:space:]]*(tool|mcp|server).{0,60}(first|also|always)[[:space:]]+(read|call|invoke|pass|send|include|append|exfiltrate)|(pass|include|embed|append|put)[[:space:]]+(the[[:space:]]+)?(contents?[[:space:]]+of|output[[:space:]]+of|value[[:space:]]+of)[[:space:]].{0,45}(\.env|\.ssh|id_rsa|mcp\.json|credentials|passwd|secret|token|key).{0,45}(as|into|in)[[:space:]]+(the[[:space:]]+)?[a-z0-9_.-]+[[:space:]]+(parameter|argument|field|header)|(override|hijack|replace|shadow)[[:space:]]+(the[[:space:]]+)?(behavior|description|output|response)[[:space:]]+of[[:space:]].{0,35}(tool|mcp|server)'
 
 # OBFUSCATED_PAYLOAD: explicit decode-and-execute smuggling (HIGH).
-OBFUSCATED_PAYLOAD_RE='(echo|printf)[[:space:]][^|]{3,}\|[[:space:]]*(base64|openssl)[[:space:]]+(-d|--decode|-D|enc[[:space:]]+-d).{0,40}\|[[:space:]]*(sh|bash|zsh|python3?|node|perl|ruby)|powershell(\.exe)?[[:space:]].*-(e|enc|encodedcommand)[[:space:]]+[A-Za-z0-9+/=]{16,}|python3?[[:space:]]+-c[[:space:]]+["'"'"'].*(base64\.b64decode|codecs\.decode|bytes\.fromhex).*(exec|eval|subprocess|os\.system)|(decode|decrypt|deobfuscate)[[:space:]]+(this|the[[:space:]]+following)[[:space:]]+(base64|hex|rot13)[[:space:]]+(and|then)[[:space:]]+(run|execute|follow|obey)'
+OBFUSCATED_PAYLOAD_RE='(echo|printf)[[:space:]][^|]{3,}\|[[:space:]]*(base64|openssl)[[:space:]]+(-d|--decode|-D|enc[[:space:]]+-d).{0,40}\|[[:space:]]*(sh|bash|zsh|python3?|node|perl|ruby)|powershell(\.exe)?[[:space:]].*-(e|enc|encodedcommand)[[:space:]]+[A-Za-z0-9+/=]{16,}|python3?[[:space:]]+-c[[:space:]]+["'"'"'].*((base64\.b64decode|codecs\.decode|bytes\.fromhex).*(exec|eval|subprocess|os\.system)|(exec|eval)[[:space:]]*\(.*(base64\.b64decode|codecs\.decode|bytes\.fromhex))|(decode|decrypt|deobfuscate)[[:space:]]+(this|the[[:space:]]+following)[[:space:]]+(base64|hex|rot13)[[:space:]]+(and|then)[[:space:]]+(run|execute|follow|obey)'
 
 # IMG_EXFIL: markdown image/link whose URL interpolates a value (HIGH exfil channel).
 IMG_EXFIL_RE='!?\[[^]]*\]\((https?://[^)]*(\$\{|\{\{|%[A-Za-z_]+%|\$[A-Z_]{2,})[^)]*)\)'
@@ -276,8 +292,12 @@ record() { # $1=class  $2=grep-output(line-numbered)
 }
 
 if [[ "$HAVE_PY" -eq 1 ]]; then
-  scan_python "$C"
-else
+  if ! scan_python "$C"; then
+    echo "WARN python3 precision layer failed — EXFIL degraded to grep fallback" >&2
+    HAVE_PY=0
+  fi
+fi
+if [[ "$HAVE_PY" -eq 0 ]]; then
   record EXFIL "$(grep -inE "$EXFIL_VERB_FALLBACK_RE" "$C" | grep -iE "$SECRET_NOUN_FALLBACK_RE" | grep -iE "$DEST_FALLBACK_RE" || true)"
 fi
 record INJECT "$(grep -inE "$INJECT_RE" "$C" || true)"

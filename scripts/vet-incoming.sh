@@ -35,7 +35,7 @@
 # HONEST HEADER: KNOWN patterns only, trivially evadable. NOT a replacement for
 # Socket / Snyk / `npm audit` / Semgrep / sandbox detonation. A clean result is NOT
 # proof of safety — it means "no known adoption red flag matched." Read the code you
-# adopt; run `npm install --ignore-scripts` and review lifecycle scripts by hand.
+# adopt; run \`npm install --ignore-scripts\` and review lifecycle scripts by hand.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -137,12 +137,12 @@ while IFS= read -r pj; do
   hits="$(grep -nE '"(preinstall|install|postinstall|preuninstall|postuninstall|prepare|prepublish|prepublishOnly)"[[:space:]]*:' "$pj" 2>/dev/null || true)"
   if [[ -n "$hits" ]]; then
     LC_HIT=1
-    high "lifecycle script(s) in ${pj#"$DIR"/} — run arbitrary code on `npm/pnpm install`:"
+    high "lifecycle script(s) in ${pj#"$DIR"/} — run arbitrary code on \`npm/pnpm install\`:"
     printf '%s\n' "$hits" | sed 's/^/         /'
   fi
 done < <(files | grep -E '/package\.json$' || true)
 [[ "$LC_HIT" -eq 0 ]] && note "no install-time lifecycle scripts found" || \
-  note "→ adopt with `npm install --ignore-scripts` and review each script by hand."
+  note "→ adopt with \`npm install --ignore-scripts\` and review each script by hand."
 
 # ── 2b. Python setup.py install-time hooks ──────────────────────────────────
 echo "[adopt] Python setup.py install-time hooks"
