@@ -30,7 +30,7 @@ description: >-
   CLEAN means no known pattern matched; it does not mean safe. Defensive use only —
   not an attacker toolkit.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # agent-security
@@ -123,12 +123,19 @@ dropper vector (obfuscated decode-then-exec smuggled into a scaffold's build con
 
 ```sh
 scripts/vet-incoming.sh ./cloned-template          # a local dir/template/package
+scripts/vet-incoming.sh https://github.com/owner/starter         # positional URL (or --url <git-url>)
 scripts/vet-incoming.sh --url https://github.com/owner/starter   # shallow-clone, scan, clean up
 ```
 
-Runs the shared dropper/secret/invisible-unicode engine PLUS adoption checks: package.json
-install-time lifecycle scripts (`postinstall` etc.), dropper shapes in build/test/config files,
-committed git hooks, CI `curl|bash`/unpinned-action shapes, editor autorun, minified eval. Emits
+Runs the shared dropper/secret/invisible-unicode engine (surfacing matched file/line details on
+CRITICAL hits) PLUS adoption checks: `package.json` install-time lifecycle scripts (`postinstall`
+etc.), Python `setup.py` install-time exec/network/`cmdclass` hooks, dropper shapes in
+build/test/config files, committed git hooks, CI `curl|bash`/unpinned-action shapes, editor
+autorun, **agent rule/instruction files** (`.cursorrules`, `.cursor/rules/*`, `CLAUDE.md`,
+`AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.github/copilot-instructions.md`, plus
+`.claude/settings*.json` hooks and consent-bypass flags — Rules File Backdoor / OWASP ASI04),
+**committed MCP configs** (`.mcp.json`, `.cursor/mcp.json` — shell exec flagged HIGH, any
+committed MCP config flagged for REVIEW), and minified eval. Emits
 an **ADOPT / REVIEW / REJECT** verdict (REJECT exits nonzero). KNOWN patterns only, evadable, not
 a replacement for Socket/Snyk/`npm audit`/Semgrep — a clean verdict is not proof of safety. Read
 `references/vetting-inbound.md`; adopt only after understanding any flagged item, and prefer
@@ -160,11 +167,17 @@ minimal automation-token recipe, and the exact Settings URLs:
 ### `scan-content` — untrusted-content tripwire (KNOWN patterns only)
 
 A heuristic scanner for content the agent is about to read **as data** — web-search
-results, fetched pages, tool/MCP outputs, bus/mailbox messages, pasted text. Flags KNOWN
-injection and social-engineering shapes: imperative instructions aimed at the assistant,
-exfiltration requests, credential/system-prompt solicitation, covert-action requests,
-hidden invisible-unicode, markdown-image/link exfil channels, and social-engineering
-markers (urgency / authority / fake approval / safety-bypass).
+results, fetched pages, tool/MCP outputs, bus/mailbox messages, pasted text, or inbound
+skill/rule files. Flags KNOWN injection and social-engineering shapes (aligned with OWASP
+Agentic Top 10 `ASI01`–`ASI04` and 2026 MCP/skill threats): imperative instructions aimed
+at the assistant, word-bounded exfiltration requests (excluding negated safety prose),
+credential/system-prompt solicitation, covert-action requests, hidden invisible-unicode
+(including Unicode Tag `U+E0000..U+E007F` ASCII-smuggling preview decoding, while exempting
+GitHub/Dependabot `@\u200busername` anti-mention spaces), **MCP tool-description poisoning /
+cross-server shadowing / parameter smuggling** (`MCP_POISON`), **hidden HTML & markdown
+comment injections** (`HIDDEN_COMMENT`), **decode-and-execute obfuscated payloads**
+(`OBFUSCATED_PAYLOAD`), markdown-image/link exfil channels, and social-engineering markers
+(urgency / authority / fake approval / safety-bypass).
 
 ```sh
 scripts/scan-content.sh fetched.txt        # scan a file

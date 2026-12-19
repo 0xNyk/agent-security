@@ -5,6 +5,14 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-19
+
+- **scan-content: fewer false positives, new 2026 classes.** Word-bounded, negation-aware EXFIL; GitHub @+ZWSP mention exempt; Unicode Tag smuggling with decoded preview; new MCP_POISON, HIDDEN_COMMENT and OBFUSCATED_PAYLOAD classes.
+- **vet-incoming: rule files, MCP configs, setup.py.** Scans `.cursorrules`, `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, Copilot instructions and `.claude/settings*.json`; flags committed `.mcp.json` and `setup.py` install hooks; accepts a positional git URL; shows engine finding detail.
+- **ci:** cancel superseded pull-request runs (#4).
+
+### Earlier unreleased work (now in 0.4.0)
+
 - **solana: a pre-sign check for one serialized transaction.** `scripts/check-solana-tx.sh` reads a base64 legacy or v0 transaction and a policy file and returns `ALLOW`, `REVIEW`, or `BLOCK` with the same exit codes as `check-url.sh`. Static mode is offline: program allowlist, system assign of the signer, token set-authority, approve, close-account, durable nonce, explicit lamport and token outflows, and undecodable bytes. Simulation is off unless the policy asks and the operator passes `--rpc` or `SOLANA_RPC_URL`; the tree ships no endpoint. A required simulation that cannot be run is REVIEW, never ALLOW. Every result lists what was not checked. `ALLOW` means those rules did not fire.
 - **ioc: drift you can review, and skills as an install surface.** A drifted home agent
   config now comes with `config-diff:` notes that list the keys that changed, taken from a

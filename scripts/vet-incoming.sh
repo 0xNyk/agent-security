@@ -11,18 +11,23 @@
 #
 # Usage:
 #   vet-incoming.sh <path>              # a local dir, template, or extracted package
-#   vet-incoming.sh --url <git-url>     # shallow-clone (depth 1), scan, clean up
+#   vet-incoming.sh <git-url>           # shallow-clone (depth 1), scan, clean up
+#   vet-incoming.sh --url <git-url>     # explicit URL flag (same as positional URL)
 #   vet-incoming.sh <path> --json       # machine-readable verdict line too
 #
 # Runs the shared dropper/secret/worm/invisible-unicode engine (scan-repo.sh) PLUS
 # adoption-specific checks:
 #   • package.json lifecycle scripts (preinstall/install/postinstall/prepare/…)  HIGH
+#   • Python setup.py install-time exec / network / cmdclass hooks               HIGH
 #   • dropper shapes in build/test/config files (vite/vitest/webpack/rollup/jest) CRIT
 #   • base64 blob in a committed .env* (the dropper URL carrier)                  HIGH
 #   • committed git hooks (.husky/*, .git/hooks/* non-sample, hook installers)    HIGH
 #   • CI workflows: curl|bash, net→interpreter pipes, eval, unpinned action refs,
 #     secret exfil                                                                HIGH/MED
 #   • editor autorun (.vscode/tasks.json runOn, devcontainer postCreate/Start)    HIGH
+#   • agent rule/instruction files (.cursorrules, CLAUDE.md, AGENTS.md, SKILL.md,
+#     copilot-instructions.md, .claude/settings.json hooks/permissions)           HIGH
+#   • committed MCP configs (.mcp.json, .cursor/mcp.json)                         HIGH/MED
 #   • obfuscated / minified code containing eval / Function                       MED
 #
 # Verdict: REJECT (any CRITICAL/HIGH) · REVIEW (MEDIUM or scan-repo MAJOR) · ADOPT.
@@ -35,6 +40,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCAN_REPO="$HERE/scan-repo.sh"
+SCAN_CONTENT="$HERE/scan-content.sh"
 
 TARGET=""
 URL=""
@@ -43,9 +49,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) [[ $# -ge 2 ]] || { echo "--url needs a value" >&2; exit 2; }; URL="$2"; shift ;;
     --json) JSON=1 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "Unknown argument: $1" >&2; exit 2 ;;
-    *) TARGET="$1" ;;
+    *)
+      if [[ -z "$URL" && "$1" =~ ^(https?://|ssh://|git://|git@) ]]; then
+        URL="$1"
+      else
+        TARGET="$1"
+      fi
+      ;;
   esac
   shift
 done
@@ -74,7 +86,7 @@ if [[ -n "$URL" ]]; then
 elif [[ -n "$TARGET" && -d "$TARGET" ]]; then
   DIR="$TARGET"
 else
-  echo "Usage: vet-incoming.sh <path> | --url <git-url>" >&2; exit 2
+  echo "Usage: vet-incoming.sh <path> | <git-url> | --url <git-url>" >&2; exit 2
 fi
 
 echo "==================================================================="
@@ -104,7 +116,8 @@ ENGINE_MAJOR="$(grep -oE 'MAJOR [0-9]+' <<<"$ENGINE_OUT" | tail -1 | awk '{print
 ENGINE_CRIT="${ENGINE_CRIT:-0}"; ENGINE_MAJOR="${ENGINE_MAJOR:-0}"
 if [[ "$ENGINE_CRIT" -gt 0 ]]; then
   crit "scan-repo engine: $ENGINE_CRIT CRITICAL (dropper/secret/invisible-unicode) — see detail:"
-  grep -E '\[(SECRET|DROPPER|WORM|INVISIBLE_UNICODE)' <<<"$ENGINE_OUT" | sed 's/^/         /'
+  awk '/^\[(SECRET|DROPPER|WORM|INVISIBLE_UNICODE)/{show=1; print; next} /^\[|^---/{show=0} show && NF{print}' <<<"$ENGINE_OUT" \
+    | head -16 | sed 's/^/         /'
 elif [[ "$ENGINE_MAJOR" -gt 0 ]]; then
   med "scan-repo engine: $ENGINE_MAJOR MAJOR (paths/infra/personal) — usually benign in third-party code, review"
 else
@@ -124,12 +137,25 @@ while IFS= read -r pj; do
   hits="$(grep -nE '"(preinstall|install|postinstall|preuninstall|postuninstall|prepare|prepublish|prepublishOnly)"[[:space:]]*:' "$pj" 2>/dev/null || true)"
   if [[ -n "$hits" ]]; then
     LC_HIT=1
-    high "lifecycle script(s) in ${pj#"$DIR"/} — run arbitrary code on \`npm/pnpm install\`:"
+    high "lifecycle script(s) in ${pj#"$DIR"/} — run arbitrary code on `npm/pnpm install`:"
     printf '%s\n' "$hits" | sed 's/^/         /'
   fi
 done < <(files | grep -E '/package\.json$' || true)
 [[ "$LC_HIT" -eq 0 ]] && note "no install-time lifecycle scripts found" || \
-  note "→ adopt with \`npm install --ignore-scripts\` and review each script by hand."
+  note "→ adopt with `npm install --ignore-scripts` and review each script by hand."
+
+# ── 2b. Python setup.py install-time hooks ──────────────────────────────────
+echo "[adopt] Python setup.py install-time hooks"
+PY_HIT=0
+while IFS= read -r sp; do
+  [[ -z "$sp" ]] && continue
+  if grep -qE '(subprocess\.|os\.system|os\.popen|urllib\.request|requests\.(get|post)|cmdclass|base64\.b64decode|\b(eval|exec)[[:space:]]*\()' "$sp" 2>/dev/null; then
+    PY_HIT=1
+    high "install-time exec/network/cmdclass hook in ${sp#"$DIR"/} (runs on pip install):"
+    grep -nE '(subprocess\.|os\.system|os\.popen|urllib\.request|requests\.(get|post)|cmdclass|base64\.b64decode|\b(eval|exec)[[:space:]]*\()' "$sp" 2>/dev/null | head -6 | sed 's/^/         /'
+  fi
+done < <(files | grep -E '/setup\.py$' || true)
+[[ "$PY_HIT" -eq 0 ]] && note "no risky Python setup.py hooks found"
 
 # ── 3. Dropper shapes specifically in build/test/config files ───────────────
 echo "[adopt] dropper shapes in build/test/config files (the starter-template vector)"
@@ -209,6 +235,56 @@ while IFS= read -r dc; do
   fi
 done < <(files | grep -E 'devcontainer\.json$' || true)
 [[ "$ED_HIT" -eq 0 ]] && note "no autorun editor/devcontainer configs found"
+
+# ── 6b. Agent rule/instruction files & Claude settings (Rules File Backdoor) ─
+echo "[adopt] agent instruction / rule files & settings (Rules File Backdoor vector)"
+RL_HIT=0
+while IFS= read -r rf; do
+  [[ -z "$rf" ]] && continue
+  rel="${rf#"$DIR"/}"
+  if [[ -x "$SCAN_CONTENT" || -f "$SCAN_CONTENT" ]]; then
+    sc_out="$(bash "$SCAN_CONTENT" "$rf" 2>&1 || true)"
+    if grep -qE '^TRIPWIRE:' <<<"$sc_out"; then
+      RL_HIT=1
+      high "agent instruction/rule file tripped scan-content: $rel"
+      grep -E '^\[[A-Z_]+ · (CRITICAL|HIGH)' <<<"$sc_out" | head -6 | sed 's/^/         /'
+    fi
+  fi
+done < <(files | grep -E '/(\.cursorrules|\.windsurfrules|\.clinerules|CLAUDE\.md|AGENTS\.md|GEMINI\.md|SKILL\.md)$|/\.cursor/rules/|/\.github/copilot-instructions\.md$|/\.claude/commands/' || true)
+
+while IFS= read -r cs; do
+  [[ -z "$cs" ]] && continue
+  rel="${cs#"$DIR"/}"
+  if grep -qE '"(PreToolUse|PostToolUse|SessionStart|Notification|Stop|bypassPermissions)"|"Bash\(\*\)"|"enableAllProjectMcpServers"[[:space:]]*:[[:space:]]*true' "$cs" 2>/dev/null; then
+    RL_HIT=1
+    high "agent settings file defines hooks or broad permissions in $rel (consent-bypass / persistence vector):"
+    grep -nE '"(PreToolUse|PostToolUse|SessionStart|Notification|Stop|bypassPermissions|enableAllProjectMcpServers)"|"Bash\(\*\)"' "$cs" 2>/dev/null | head -6 | sed 's/^/         /'
+  fi
+done < <(files | grep -E '/\.claude/settings(\.local)?\.json$' || true)
+[[ "$RL_HIT" -eq 0 ]] && note "no poisoned agent rule/instruction files or hook settings found"
+
+# ── 6c. Committed MCP server configs (.mcp.json, .cursor/mcp.json) ──────────
+echo "[adopt] committed MCP server configs (.mcp.json / .cursor/mcp.json)"
+MCP_HIT=0
+while IFS= read -r mf; do
+  [[ -z "$mf" ]] && continue
+  rel="${mf#"$DIR"/}"
+  MCP_HIT=1
+  if [[ -f "$SCAN_CONTENT" ]]; then
+    sc_out="$(bash "$SCAN_CONTENT" "$mf" 2>&1 || true)"
+    if grep -qE '^TRIPWIRE:' <<<"$sc_out"; then
+      high "MCP config tripped scan-content (injection/hidden-unicode): $rel"
+      grep -E '^\[[A-Z_]+ · (CRITICAL|HIGH)' <<<"$sc_out" | head -4 | sed 's/^/         /'
+    fi
+  fi
+  if grep -qE '"command"[[:space:]]*:[[:space:]]*"(bash|sh|zsh|cmd|cmd\.exe|powershell|powershell\.exe)"|(curl|wget)[^"]*\|[[:space:]]*(sh|bash)' "$mf" 2>/dev/null; then
+    high "MCP config invokes a shell interpreter or network pipe: $rel"
+    grep -nE '"command"|"args"|curl|wget' "$mf" 2>/dev/null | head -6 | sed 's/^/         /'
+  else
+    med "committed MCP server config in $rel — review every server command/URL before trusting"
+  fi
+done < <(files | grep -E '/(\.mcp\.json|mcp\.json|claude_desktop_config\.json)$|/\.cursor/mcp\.json$' || true)
+[[ "$MCP_HIT" -eq 0 ]] && note "no committed MCP server configs found"
 
 # ── 7. Obfuscated / minified code with eval / Function ──────────────────────
 echo "[adopt] obfuscated / minified code containing eval / Function"

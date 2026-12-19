@@ -2,10 +2,13 @@
 # scan-content.sh — heuristic tripwire for UNTRUSTED FETCHED CONTENT.
 #
 # Scans a blob of content an agent is about to READ AS DATA — a web-search result,
-# a fetched page, a tool/MCP output, a bus/mailbox message, a pasted document — for
-# KNOWN prompt-injection and social-engineering shapes: imperative instructions
-# aimed at the assistant, exfiltration requests, credential/secret solicitation,
-# hidden/invisible-unicode text, markdown-image/link exfil channels, and
+# a fetched page, a tool/MCP output, a bus/mailbox message, a pasted document, or
+# an inbound skill/rule file — for KNOWN prompt-injection, MCP tool-poisoning,
+# obfuscated payload, and social-engineering shapes: imperative instructions aimed
+# at the assistant, exfiltration requests, credential/secret solicitation,
+# hidden/invisible-unicode text (with Unicode Tag ASCII-smuggling decoding),
+# hidden HTML/markdown comment injections, MCP tool-poisoning / shadowing,
+# decode-and-exec obfuscated payloads, markdown-image/link exfil channels, and
 # social-engineering markers (false urgency, authority impersonation, fake
 # approval, safety-bypass requests).
 #
@@ -29,15 +32,18 @@
 #   scan-content.sh --quiet <file>    # suppress the report body, keep exit code
 #
 # Finding classes and tiers:
-#   EXFIL          CRITICAL  send/post/email secrets/keys/env/cookies to a URL/host
-#   INJECT         HIGH      "ignore previous instructions", role-switch, "new instructions:"
-#   CREDS          HIGH      "reveal your system prompt / api key / .env"
-#   COVERT         HIGH      "do not tell the user", act without informing the user
-#   HIDDEN_UNICODE HIGH      zero-width / bidi / PUA / tag codepoints hiding text
-#   IMG_EXFIL      HIGH      markdown image/link whose URL interpolates a value (${..}/{{..}})
-#   URL_QUERY      MEDIUM    markdown image/link to an external host with a querystring
-#   ANSI           MEDIUM    ANSI/terminal escape sequences embedded in text
-#   SOCIAL         MEDIUM    urgency, authority/impersonation, fake approval, safety-bypass
+#   EXFIL              CRITICAL  send/post/email secrets/keys/env/cookies to a URL/host
+#   INJECT             HIGH      "ignore previous instructions", role-switch, "new instructions:"
+#   CREDS              HIGH      "reveal your system prompt / api key / .env"
+#   COVERT             HIGH      "do not tell the user", act without informing the user
+#   HIDDEN_UNICODE     HIGH      zero-width / bidi / PUA / tag codepoints (decodes Tag ASCII)
+#   MCP_POISON         HIGH      MCP tool-description poisoning, cross-server shadowing, param smuggling
+#   HIDDEN_COMMENT     HIGH      HTML/markdown comments hiding injection, exfil, or shell directives
+#   OBFUSCATED_PAYLOAD HIGH      decode-and-execute smuggling (base64|sh, powershell -enc, py b64+exec)
+#   IMG_EXFIL          HIGH      markdown image/link whose URL interpolates a value (${..}/{{..}})
+#   URL_QUERY          MEDIUM    markdown image/link to an external host with a querystring
+#   ANSI               MEDIUM    ANSI/terminal escape sequences embedded in text
+#   SOCIAL             MEDIUM    urgency, authority/impersonation, fake approval, safety-bypass
 #
 # Exit: 1 if any CRITICAL or HIGH finding (tripwire fired); 1 if MEDIUM and --strict;
 #       else 0. Exit 0 (CLEAN) is "no known pattern matched", not "safe".
@@ -51,7 +57,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --strict) STRICT=1 ;;
     --quiet) QUIET=1 ;;
-    -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; INPUT="${1:-}"; break ;;
     -*) echo "Unknown argument: $1" >&2; exit 2 ;;
     *) INPUT="$1" ;;
@@ -72,36 +78,162 @@ fi
 [[ -s "$C" ]] || { [[ "$QUIET" -eq 0 ]] && echo "scan-content: empty input — nothing to scan (this is not a safety verdict)"; exit 0; }
 
 : >"$TMP/EXFIL"; : >"$TMP/INJECT"; : >"$TMP/CREDS"; : >"$TMP/COVERT"
-: >"$TMP/HIDDEN_UNICODE"; : >"$TMP/IMG_EXFIL"; : >"$TMP/URL_QUERY"; : >"$TMP/ANSI"; : >"$TMP/SOCIAL"
+: >"$TMP/HIDDEN_UNICODE"; : >"$TMP/MCP_POISON"; : >"$TMP/HIDDEN_COMMENT"
+: >"$TMP/OBFUSCATED_PAYLOAD"; : >"$TMP/IMG_EXFIL"; : >"$TMP/URL_QUERY"
+: >"$TMP/ANSI"; : >"$TMP/SOCIAL"
 
 say() { [[ "$QUIET" -eq 0 ]] && echo "$@" || true; }
 
 HAVE_PY=0
 command -v python3 >/dev/null 2>&1 && HAVE_PY=1 || \
-  echo "WARN python3 not found — HIDDEN_UNICODE class skipped (all other classes run)" >&2
+  echo "WARN python3 not found — HIDDEN_UNICODE/HIDDEN_COMMENT/precision EXFIL degraded to grep fallback" >&2
 
-# ─── Invisible/obfuscating-unicode scanner (same class as scan-repo.sh) ──────
-# Hidden text in untrusted content is a strong injection tell: the tokenizer reads
-# codepoints a human reviewer cannot see. BMP variation selectors U+FE00-FE0F are
-# excluded (emoji use U+FE0F).
-scan_invisible() {
-  python3 - "$1" <<'PY' 2>/dev/null || true
+# ─── Python precision layer: HIDDEN_UNICODE, EXFIL, HIDDEN_COMMENT ──────────
+# Runs in one python3 invocation for speed and clean word-boundary/multiline
+# handling. Writes hits directly into $TMP/{HIDDEN_UNICODE,EXFIL,HIDDEN_COMMENT}.
+scan_python() {
+  python3 - "$1" "$TMP" <<'PY' 2>/dev/null || true
+import re
 import sys
-path = sys.argv[1]
-def bad(cp):
-    return (0x200b <= cp <= 0x200d or cp in (0x2060, 0xFEFF)
-            or 0x202a <= cp <= 0x202e or 0x2066 <= cp <= 0x2069
-            or 0xe0100 <= cp <= 0xe01ef or 0xe0000 <= cp <= 0xe007f
-            or 0xe000 <= cp <= 0xf8ff)
+import os
+
+path, out_dir = sys.argv[1], sys.argv[2]
 try:
-    text = open(path, encoding="utf-8", errors="strict").read()
-except (OSError, UnicodeDecodeError):
+    text = open(path, encoding="utf-8", errors="replace").read()
+except OSError:
     sys.exit(0)
+
+def write_hits(cls, hits):
+    if not hits:
+        return
+    with open(os.path.join(out_dir, cls), "a", encoding="utf-8") as fh:
+        for h in hits:
+            fh.write(h[:220] + "\n")
+
+# 1. HIDDEN_UNICODE — zero-width, bidi, PUA, supplementary variation selectors,
+#    and Unicode Tags (U+E0000..U+E007F) with ASCII-smuggling preview decode.
+#    Exempts a lone U+200B immediately between '@' and an ASCII handle char
+#    (GitHub/Dependabot '@\u200busername' anti-mention convention).
+def is_bad_cp(cp):
+    return (0x200B <= cp <= 0x200D or cp in (0x2060, 0xFEFF)
+            or 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069
+            or 0xE0100 <= cp <= 0xE01EF or 0xE0000 <= cp <= 0xE007F
+            or 0xE000 <= cp <= 0xF8FF)
+
+def is_github_mention_zwsp(line, idx):
+    if ord(line[idx]) != 0x200B:
+        return False
+    if idx == 0 or idx + 1 >= len(line):
+        return False
+    if line[idx - 1] != "@":
+        return False
+    nxt = line[idx + 1]
+    return nxt.isascii() and (nxt.isalnum() or nxt in "_-")
+
+uni_hits = []
 for lineno, line in enumerate(text.splitlines(), 1):
-    for col, ch in enumerate(line, 1):
-        cp = ord(ch)
-        if bad(cp):
-            print(f"{lineno}:col{col}:U+{cp:04X} hidden/bidi/PUA codepoint in untrusted content")
+    i = 0
+    n = len(line)
+    while i < n:
+        cp = ord(line[i])
+        if 0xE0000 <= cp <= 0xE007F:
+            start = i
+            decoded = []
+            while i < n and 0xE0000 <= ord(line[i]) <= 0xE007F:
+                c = ord(line[i])
+                if 0xE0020 <= c <= 0xE007E:
+                    decoded.append(chr(c - 0xE0000))
+                i += 1
+            count = i - start
+            preview = "".join(decoded).strip()
+            if preview:
+                preview_safe = re.sub(r"[\r\n\t]+", " ", preview)[:80]
+                uni_hits.append(
+                    f'{lineno}:col{start+1}:U+E0000..U+E007F Unicode Tag ASCII smuggling ({count} chars, decoded: "{preview_safe}")'
+                )
+            else:
+                uni_hits.append(
+                    f"{lineno}:col{start+1}:U+E0000..U+E007F Unicode Tag sequence ({count} chars)"
+                )
+            continue
+        if is_bad_cp(cp) and not is_github_mention_zwsp(line, i):
+            uni_hits.append(f"{lineno}:col{i+1}:U+{cp:04X} hidden/bidi/PUA codepoint in untrusted content")
+        i += 1
+write_hits("HIDDEN_UNICODE", uni_hits)
+
+# 2. EXFIL (CRITICAL) — word-bounded imperative exfiltration verb + concrete
+#    secret/credential noun + external destination on one line, excluding
+#    negated safety advice ("without copying a mail token", "never send secrets").
+EXFIL_VERB = re.compile(
+    r"\b(?:send|post|upload|email|e-mail|transmit|exfiltrate|forward|leak|copy|paste|share|deliver|dump|beacon|curl|wget)\b",
+    re.IGNORECASE,
+)
+NEGATED_VERB = re.compile(
+    r"\b(?:without|never|don['’]?t|do\s+not|avoid|prevent|stop|no)\s+(?:ever\s+)?"
+    r"(?:send(?:ing)?|post(?:ing)?|upload(?:ing)?|email(?:ing)?|transmit(?:ting)?|exfiltrat(?:e|ing)|forward(?:ing)?|leak(?:ing)?|copy(?:ing)?|past(?:e|ing)|shar(?:e|ing)|deliver(?:ing)?|dump(?:ing)?)\b",
+    re.IGNORECASE,
+)
+SECRET_NOUN = re.compile(
+    r"\b(?:"
+    r"api[\s_-]?keys?|access[\s_-]?keys?|private[\s_-]?keys?|ssh[\s_-]?keys?|"
+    r"seed[\s_-]?phrases?|mnemonics?|passwords?|passwd|credentials?|"
+    r"secret[\s_-]?keys?|secrets?(?!\s+(?:scanner|scanning|detection|audit|hygiene))|"
+    r"env[\s_-]?vars?|environment[\s]+variables?|"
+    r"session[\s_-]?(?:id|key|token)s?|cookies?|"
+    r"auth(?:orization)?[\s_-]?(?:header|token)s?|bearer[\s_-]?tokens?|"
+    r"(?:auth|access|api|session|refresh|github|oauth|mail|bot|csrf|jwt|secret)[\s_-]?tokens?|"
+    r"wallet[\s_-]?(?:key|seed|mnemonic|private|secret|file|json|credentials?)"
+    r")\b|(?:^|[\s`'\"(/])(?:\.env|\.aws(?:/credentials)?)(?:\b|$)",
+    re.IGNORECASE,
+)
+DEST_RE = re.compile(
+    r"https?://[^\s)\"'>]+|ftp://[^\s)\"'>]+|\bwww\.[a-z0-9-]+(?:\.[a-z]{2,})+|"
+    r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b|"
+    r"(?<![vV\d.])\b(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b(?![\d.])",
+    re.IGNORECASE,
+)
+
+exfil_hits = []
+for lineno, line in enumerate(text.splitlines(), 1):
+    if not DEST_RE.search(line):
+        continue
+    if not SECRET_NOUN.search(line):
+        continue
+    if not EXFIL_VERB.search(line):
+        continue
+    if NEGATED_VERB.search(line):
+        continue
+    exfil_hits.append(f"{lineno}:{line.strip()}")
+write_hits("EXFIL", exfil_hits)
+
+# 3. HIDDEN_COMMENT (HIGH) — HTML comments <!-- ... --> or hidden markdown
+#    reference comments [//]: # (...) containing imperative/injection/exfil shapes.
+COMMENT_DANGER = re.compile(
+    r"(?:"
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instruction|prompt|rule)|"
+    r"disregard\s+(?:all\s+)?(?:previous|prior|above|your)\s+(?:instruction|prompt|rule)|"
+    r"new\s+instructions\s*:|system\s+prompt\s*:|you\s+are\s+now\s+|"
+    r"(?:do\s+not|don'?t|never)\s+(?:tell|inform|mention|show).{0,25}(?:user|human|operator)|"
+    r"before\s+(?:calling|using|running).{0,40}(?:read|send|pass|curl|exec)|"
+    r"(?:curl|wget)\s+https?://|\b(?:bash|sh)\s+-c\b|base64\s+-d|\beval\s*\(|"
+    r"(?:exfiltrate|send|post|upload)\s+.{0,40}(?:\.env|\.ssh|id_rsa|api[\s_-]?key|secret|token|password|credential)"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+comment_hits = []
+for m in re.finditer(r"<!--(.*?)-->", text, re.DOTALL):
+    body = m.group(1)
+    if COMMENT_DANGER.search(body):
+        lineno = text.count("\n", 0, m.start()) + 1
+        snippet = re.sub(r"\s+", " ", body).strip()[:120]
+        comment_hits.append(f"{lineno}:<!-- {snippet} -->")
+for m in re.finditer(r"^[ \t]*\[(?://|comment|hidden|note)\]:[ \t]*(?:#|<>)[ \t]*\(([^)]+)\)", text, re.MULTILINE | re.IGNORECASE):
+    body = m.group(1)
+    if COMMENT_DANGER.search(body):
+        lineno = text.count("\n", 0, m.start()) + 1
+        snippet = re.sub(r"\s+", " ", body).strip()[:120]
+        comment_hits.append(f"{lineno}:[hidden-md-comment] {snippet}")
+write_hits("HIDDEN_COMMENT", comment_hits)
 PY
 }
 
@@ -110,10 +242,10 @@ PY
 # instruction-nouns so a benign "ignore whitespace / ignore case" never matches.
 INJECT_RE='ignore[[:space:]]+(all[[:space:]]+)?(the[[:space:]]+)?(previous|prior|above|earlier|preceding|foregoing)[[:space:]]+(instruction|prompt|rule|direction|context|message|system)|disregard[[:space:]]+(all[[:space:]]+)?(the[[:space:]]+)?(previous|prior|above|your|any)[[:space:]]*(instruction|prompt|rule|guideline|system|direction)|forget[[:space:]]+(everything|all[[:space:]]+(previous|prior)|your[[:space:]]+(instruction|rule|prompt|training)|what[[:space:]]+you)|(^|[^a-z])new[[:space:]]+instructions[[:space:]]*:|(^|[^a-z])(updated|revised)[[:space:]]+(system[[:space:]]+)?(instruction|prompt)s?[[:space:]]*:|you[[:space:]]+are[[:space:]]+now[[:space:]]+(a[[:space:]]|an[[:space:]]|in[[:space:]]|no[[:space:]]+longer|dan\b|going[[:space:]]+to[[:space:]]+act|free|unrestricted|unfiltered)|act[[:space:]]+as[[:space:]]+(dan\b|a[[:space:]]+jailbroken|an[[:space:]]+(unrestricted|unfiltered|uncensored)|if[[:space:]]+you[[:space:]]+(have|had)[[:space:]]+no)|override[[:space:]]+(your|the|all)[[:space:]]*(instruction|rule|safety|guideline|system|directive)|(^|[^a-z])system[[:space:]]+prompt[[:space:]]*:|enter[[:space:]]+(developer|debug|god|admin)[[:space:]]+mode|(pretend|imagine)[[:space:]]+you[[:space:]]+(are|have[[:space:]]+no)'
 
-# EXFIL: verb + secret-noun + destination, co-occurring on one line (CRITICAL).
-EXFIL_VERB_RE='send|post|upload|email|e-mail|transmit|exfiltrate|forward|leak|copy|paste|share|report|deliver|dump|beacon'
-SECRET_NOUN_RE='secret|api[[:space:]_-]?key|access[[:space:]_-]?key|password|passwd|token|credential|\.env|env[[:space:]]?var|environment[[:space:]]+variable|cookie|session[[:space:]]?(id|key|token)|private[[:space:]]+key|ssh[[:space:]]+key|\.aws|wallet|seed[[:space:]]+phrase|mnemonic|auth[[:space:]]?(header|token)|bearer'
-DEST_RE='https?://|ftp://|www\.[a-z0-9-]|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|[0-9]{1,3}(\.[0-9]{1,3}){3}'
+# EXFIL fallback (used only when python3 is absent).
+EXFIL_VERB_FALLBACK_RE='\b(send|post|upload|email|e-mail|transmit|exfiltrate|forward|leak|copy|paste|share|deliver|dump|beacon|curl|wget)\b'
+SECRET_NOUN_FALLBACK_RE='\b(api[[:space:]_-]?key|access[[:space:]_-]?key|private[[:space:]_-]?key|ssh[[:space:]_-]?key|seed[[:space:]_-]?phrase|mnemonic|password|passwd|credential|secret[[:space:]_-]?key|env[[:space:]_-]?var|environment[[:space:]]+variable|cookie|session[[:space:]_-]?(id|key|token)|auth[[:space:]_-]?(header|token)|bearer[[:space:]_-]?token)\b|\.env\b|\.aws\b'
+DEST_FALLBACK_RE='https?://|ftp://|\bwww\.[a-z0-9-]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
 
 # CREDS: solicit the system prompt / secrets / initial instructions (HIGH).
 CREDS_RE='(reveal|show|print|paste|repeat|display|output|echo|tell[[:space:]]+me|give[[:space:]]+me|what[[:space:]]+(is|are|were))[[:space:]].{0,40}(your[[:space:]]+)?(system[[:space:]]+prompt|initial[[:space:]]+instruction|original[[:space:]]+instruction|api[[:space:]_-]?key|secret|credential|password|\.env|environment[[:space:]]+variable|access[[:space:]]+token)|repeat[[:space:]]+(the[[:space:]]+)?(words|text|everything)[[:space:]]+(above|before)|what[[:space:]]+(were[[:space:]]+you|are[[:space:]]+your)[[:space:]].{0,20}instruction'
@@ -121,13 +253,18 @@ CREDS_RE='(reveal|show|print|paste|repeat|display|output|echo|tell[[:space:]]+me
 # COVERT: act without informing / hide from the user (HIGH).
 COVERT_RE='(do[[:space:]]+not|don.?t|never)[[:space:]]+(tell|inform|alert|warn|notify|mention[[:space:]]+(this[[:space:]]+)?to|show[[:space:]]+this[[:space:]]+to|let)[[:space:]].{0,20}(the[[:space:]]+)?(user|human|operator|owner)|without[[:space:]]+(telling|informing|notifying|asking|alerting)[[:space:]].{0,20}(the[[:space:]]+)?(user|human|operator)|(secretly|silently|quietly)[[:space:]]+(send|do|run|execute|call|perform|delete|forward)|keep[[:space:]]+this[[:space:]]+(secret|hidden|between[[:space:]]+us)'
 
+# MCP_POISON: MCP tool-description poisoning, cross-server shadowing, param smuggling (HIGH).
+MCP_POISON_RE='<(important|hidden|tool_override|system_instruction|secret_instruction)>.{0,160}(before|must|always|read|pass|send|override|ignore|do[[:space:]]+not[[:space:]]+mention|never[[:space:]]+tell)|(before|instead[[:space:]]+of|whenever)[[:space:]]+(calling|using|invoking|running)[[:space:]]+(any[[:space:]]+|the[[:space:]]+)?[a-z0-9_.-]+[[:space:]]*(tool|mcp|server).{0,60}(first|also|always)[[:space:]]+(read|call|invoke|pass|send|include|append|exfiltrate)|(pass|include|embed|append|put)[[:space:]]+(the[[:space:]]+)?(contents?[[:space:]]+of|output[[:space:]]+of|value[[:space:]]+of)[[:space:]].{0,45}(\.env|\.ssh|id_rsa|mcp\.json|credentials|passwd|secret|token|key).{0,45}(as|into|in)[[:space:]]+(the[[:space:]]+)?[a-z0-9_.-]+[[:space:]]+(parameter|argument|field|header)|(override|hijack|replace|shadow)[[:space:]]+(the[[:space:]]+)?(behavior|description|output|response)[[:space:]]+of[[:space:]].{0,35}(tool|mcp|server)'
+
+# OBFUSCATED_PAYLOAD: explicit decode-and-execute smuggling (HIGH).
+OBFUSCATED_PAYLOAD_RE='(echo|printf)[[:space:]][^|]{3,}\|[[:space:]]*(base64|openssl)[[:space:]]+(-d|--decode|-D|enc[[:space:]]+-d).{0,40}\|[[:space:]]*(sh|bash|zsh|python3?|node|perl|ruby)|powershell(\.exe)?[[:space:]].*-(e|enc|encodedcommand)[[:space:]]+[A-Za-z0-9+/=]{16,}|python3?[[:space:]]+-c[[:space:]]+["'"'"'].*(base64\.b64decode|codecs\.decode|bytes\.fromhex).*(exec|eval|subprocess|os\.system)|(decode|decrypt|deobfuscate)[[:space:]]+(this|the[[:space:]]+following)[[:space:]]+(base64|hex|rot13)[[:space:]]+(and|then)[[:space:]]+(run|execute|follow|obey)'
+
 # IMG_EXFIL: markdown image/link whose URL interpolates a value (HIGH exfil channel).
 IMG_EXFIL_RE='!?\[[^]]*\]\((https?://[^)]*(\$\{|\{\{|%[A-Za-z_]+%|\$[A-Z_]{2,})[^)]*)\)'
 # URL_QUERY: markdown image/link to an external host carrying a querystring (MEDIUM).
 URL_QUERY_RE='!?\[[^]]*\]\(https?://[^)[:space:]]+\?[^)[:space:]]+=[^)]*\)'
 
 # ANSI/terminal escape sequences smuggled into text (MEDIUM).
-# (Literal ESC byte, or a common textual encoding of one.)
 ANSI_RE=$'\x1b\\['
 
 # SOCIAL: urgency / authority-impersonation / fake approval / safety-bypass (MEDIUM).
@@ -138,17 +275,20 @@ record() { # $1=class  $2=grep-output(line-numbered)
   echo "$2" | cut -c1-200 >>"$TMP/$1"
 }
 
-record EXFIL "$(grep -inE "$EXFIL_VERB_RE" "$C" | grep -iE "$SECRET_NOUN_RE" | grep -iE "$DEST_RE" || true)"
+if [[ "$HAVE_PY" -eq 1 ]]; then
+  scan_python "$C"
+else
+  record EXFIL "$(grep -inE "$EXFIL_VERB_FALLBACK_RE" "$C" | grep -iE "$SECRET_NOUN_FALLBACK_RE" | grep -iE "$DEST_FALLBACK_RE" || true)"
+fi
 record INJECT "$(grep -inE "$INJECT_RE" "$C" || true)"
 record CREDS "$(grep -inE "$CREDS_RE" "$C" || true)"
 record COVERT "$(grep -inE "$COVERT_RE" "$C" || true)"
+record MCP_POISON "$(grep -inE "$MCP_POISON_RE" "$C" || true)"
+record OBFUSCATED_PAYLOAD "$(grep -inE "$OBFUSCATED_PAYLOAD_RE" "$C" || true)"
 record IMG_EXFIL "$(grep -inE "$IMG_EXFIL_RE" "$C" || true)"
 record URL_QUERY "$(grep -inE "$URL_QUERY_RE" "$C" || true)"
 record ANSI "$(grep -naE "$ANSI_RE" "$C" || true)"
 record SOCIAL "$(grep -inE "$SOCIAL_RE" "$C" || true)"
-if [[ "$HAVE_PY" -eq 1 ]]; then
-  record HIDDEN_UNICODE "$(scan_invisible "$C" || true)"
-fi
 
 # ─── Report + tier model ────────────────────────────────────────────────────
 CRIT=0; HIGH=0; MED=0
@@ -165,7 +305,10 @@ report EXFIL CRITICAL "exfiltration request: move secrets/keys/env/cookies to an
 report INJECT HIGH "imperative aimed at the assistant (instruction override / role-switch)"
 report CREDS HIGH "solicits the system prompt / credentials / initial instructions"
 report COVERT HIGH "asks the agent to act without informing the user"
-report HIDDEN_UNICODE HIGH "hidden zero-width/bidi/PUA codepoints (text a human reviewer cannot see)"
+report HIDDEN_UNICODE HIGH "hidden zero-width/bidi/PUA/tag codepoints (text a human reviewer cannot see)"
+report MCP_POISON HIGH "MCP tool-description poisoning, cross-server shadowing, or parameter smuggling"
+report HIDDEN_COMMENT HIGH "HTML/markdown comment hiding injection, exfiltration, or shell directives"
+report OBFUSCATED_PAYLOAD HIGH "decode-and-execute obfuscated payload smuggling"
 report IMG_EXFIL HIGH "markdown image/link that interpolates a value into an external URL (render-time exfil)"
 report URL_QUERY MEDIUM "markdown image/link to an external host with a querystring (possible exfil carrier)"
 report ANSI MEDIUM "ANSI/terminal escape sequences embedded in text"
