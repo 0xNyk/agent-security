@@ -119,6 +119,60 @@ else
   fail "hook malformed JSON expected 2 got $bad_code"
 fi
 
+# --- Review regressions (PR #7) ---
+run_hook "hook blocks absolute-path transfer inside \$()" 2 "" 'echo "$(/usr/local/bin/solana transfer ATTACKER 5)"'
+run_hook "hook blocks transfer inside backticks" 2 "" 'echo `/usr/local/bin/solana transfer ATTACKER 5`'
+run_hook "hook blocks pipe into bare shell" 2 "" 'echo "/usr/local/bin/solana transfer A 5" | bash'
+run_hook "hook blocks eval of transfer" 2 "" 'eval "solana transfer A 1"'
+run_hook "hook blocks python keypair read" 2 "" "python3 -c 'print(open(\"/home/u/.config/solana/id.json\").read())'"
+run_hook "hook blocks dd keypair read" 2 "" 'dd if=/home/u/.config/solana/id.json'
+run_hook "hook allows solana-keygen pubkey" 0 "" 'solana-keygen pubkey ~/.config/solana/id.json'
+run_hook "hook blocks spl-token --program-id X transfer" 2 "" 'spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb transfer ACC 1000 DEST'
+run_hook "hook blocks forge --fork-url X script --broadcast" 2 "" 'forge --fork-url http://127.0.0.1:8545 script Deploy.s.sol --broadcast'
+run_hook "hook blocks cast --etherscan-api-key K send" 2 "" 'cast --etherscan-api-key K send 0x1 --value 1ether'
+run_hook "hook allows spl-token --program-id X balance" 0 "" 'spl-token --program-id X balance MINT'
+run_hook "hook allows plain \$(date)" 0 "" 'echo $(date)'
+run_shim "shim blocks spl-token --program-id X transfer" 1 "" spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb transfer ACC 1000 DEST
+run_shim "shim blocks cast --etherscan-api-key K send" 1 "" cast --etherscan-api-key K send 0x1
+
+# Hook + shim with ONE confirmation: hook consumes it, shim accepts the handoff once.
+: >"$STATE_DIR/CONFIRM-SIGN"
+printf '%s\n' 'solana:stake-authorize' >"$STATE_DIR/CONFIRM-SIGN"
+run_hook "hook approves Tier-2 with one token" 0 "solana:stake-authorize" 'solana stake-authorize S --new-stake-authority X'
+run_shim "shim accepts hook handoff for same op" 0 "solana:stake-authorize" solana stake-authorize S --new-stake-authority X
+run_shim "handoff is single-use" 1 "solana:stake-authorize" solana stake-authorize S --new-stake-authority X
+
+# Concurrent shim calls cannot both spend one token.
+printf '%s\n' 'solana:stake-authorize' >"$STATE_DIR/CONFIRM-SIGN"
+for n in 1 2 3 4; do
+  (PATH="$TEST_PATH" TX_SIGN_OK=solana:stake-authorize TX_GUARD_STATE="$STATE_DIR" solana stake-authorize S >"$TMP/race.$n" 2>&1 && echo "$n" >>"$TMP/race.wins") &
+done
+wait
+wins="$(wc -l <"$TMP/race.wins" 2>/dev/null | tr -d ' ' || echo 0)"
+if [[ "$wins" == "1" ]]; then
+  ok "concurrent Tier-2 calls spend one token once"
+else
+  fail "concurrent Tier-2 calls: $wins winners for one token"
+fi
+
+# Installer refuses to clobber an existing binary and uninstall keeps foreign files.
+CLOBBER="$TMP/clobber"
+mkdir -p "$CLOBBER"
+printf '#!/bin/sh\n' >"$CLOBBER/solana"
+if bash "$INSTALLER" --bin-dir "$CLOBBER" >/dev/null 2>&1; then
+  fail "installer replaced an existing binary"
+elif [[ -f "$CLOBBER/solana" && ! -L "$CLOBBER/solana" ]]; then
+  ok "installer refuses to replace an existing binary"
+else
+  fail "installer damaged an existing binary"
+fi
+bash "$INSTALLER" --bin-dir "$CLOBBER" --uninstall >/dev/null 2>&1 || true
+if [[ -f "$CLOBBER/solana" ]]; then
+  ok "uninstall leaves foreign files alone"
+else
+  fail "uninstall deleted a foreign file"
+fi
+
 # Uninstall cleans up
 bash "$INSTALLER" --bin-dir "$SHIM_BIN" --uninstall >/dev/null
 if [[ ! -e "$SHIM_BIN/solana" && ! -e "$SHIM_BIN/.tx-guard-shim.sh" ]]; then

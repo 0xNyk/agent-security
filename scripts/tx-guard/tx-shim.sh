@@ -81,104 +81,123 @@ for a in "$@"; do
   esac
 done
 
-# 3. Extract first two positional subcommands (skipping leading global flags).
-sub1=""
-sub2=""
+# 3. Classify. Read the first two positional subcommands, skipping known
+#    value-taking global flags. An unknown flag before the subcommand may take
+#    a value, so in that case scan every positional pair (fail closed).
 has_broadcast=0
-skip_next=0
 for a in "$@"; do
-  if [[ "$skip_next" -eq 1 ]]; then
-    skip_next=0
-    continue
-  fi
-  case "$a" in
-    --broadcast)
-      has_broadcast=1
-      continue
-      ;;
-    -u|--url|-k|--keypair|-C|--config|--rpc-url|--from|--signer|--commitment)
-      skip_next=1
-      continue
-      ;;
-    -*)
-      continue
-      ;;
-    *)
-      if [[ -z "$sub1" ]]; then
-        sub1="$a"
-      elif [[ -z "$sub2" ]]; then
-        sub2="$a"
-      fi
-      ;;
-  esac
+  [[ "$a" == "--broadcast" ]] && has_broadcast=1
 done
 
 op=""
 tier=0
+classify() {
+  local sub1="$1" sub2="$2"
+  op=""
+  tier=0
+  case "$TOOL" in
+    solana)
+      case "$sub1" in
+        transfer|withdraw-from-nonce-account|new-nonce|delegate-stake|deactivate-stake|withdraw-stake|split-stake|merge-stake|create-stake-account|withdraw-from-vote-account)
+          op="solana:$sub1"; tier=1 ;;
+        stake-authorize|authorize-nonce-account|vote-authorize-voter|vote-authorize-withdrawer|close-vote-account)
+          op="solana:$sub1"; tier=2 ;;
+        program)
+          case "$sub2" in
+            deploy|write-buffer|extend)
+              op="solana:program-$sub2"; tier=1 ;;
+            set-upgrade-authority|set-buffer-authority|close)
+              op="solana:program-$sub2"; tier=2 ;;
+          esac
+          ;;
+      esac
+      ;;
+    spl-token)
+      case "$sub1" in
+        transfer|approve|revoke|burn|mint|create-token|create-account|wrap|unwrap|gc)
+          op="spl-token:$sub1"; tier=1 ;;
+        authorize|close|close-mint)
+          op="spl-token:$sub1"; tier=2 ;;
+      esac
+      ;;
+    anchor)
+      case "$sub1" in
+        deploy|upgrade|migrate)
+          op="anchor:$sub1"; tier=1 ;;
+        idl)
+          case "$sub2" in
+            init|upgrade)
+              op="anchor:idl-$sub2"; tier=1 ;;
+            set-authority|erase-authority|close)
+              op="anchor:idl-$sub2"; tier=2 ;;
+          esac
+          ;;
+      esac
+      ;;
+    cast)
+      case "$sub1" in
+        send|publish|mktx)
+          op="cast:$sub1"; tier=1 ;;
+        wallet)
+          case "$sub2" in
+            sign)
+              op="cast:wallet-sign"; tier=1 ;;
+            decrypt-keystore|private-key)
+              op="cast:wallet-$sub2"; tier=2 ;;
+          esac
+          ;;
+      esac
+      ;;
+    forge)
+      case "$sub1" in
+        script|create)
+          if [[ "$has_broadcast" -eq 1 ]]; then
+            op="forge:$sub1-broadcast"; tier=1
+          fi
+          ;;
+      esac
+      ;;
+  esac
+}
 
-case "$TOOL" in
-  solana)
-    case "$sub1" in
-      transfer|withdraw-from-nonce-account|new-nonce|delegate-stake|deactivate-stake|withdraw-stake|split-stake|merge-stake|create-stake-account|withdraw-from-vote-account)
-        op="solana:$sub1"; tier=1 ;;
-      stake-authorize|authorize-nonce-account|vote-authorize-voter|vote-authorize-withdrawer|close-vote-account)
-        op="solana:$sub1"; tier=2 ;;
-      program)
-        case "$sub2" in
-          deploy|write-buffer|extend)
-            op="solana:program-$sub2"; tier=1 ;;
-          set-upgrade-authority|set-buffer-authority|close)
-            op="solana:program-$sub2"; tier=2 ;;
-        esac
-        ;;
-    esac
-    ;;
-  spl-token)
-    case "$sub1" in
-      transfer|approve|revoke|burn|mint|create-token|create-account|wrap|unwrap|gc)
-        op="spl-token:$sub1"; tier=1 ;;
-      authorize|close|close-mint)
-        op="spl-token:$sub1"; tier=2 ;;
-    esac
-    ;;
-  anchor)
-    case "$sub1" in
-      deploy|upgrade|migrate)
-        op="anchor:$sub1"; tier=1 ;;
-      idl)
-        case "$sub2" in
-          init|upgrade)
-            op="anchor:idl-$sub2"; tier=1 ;;
-          set-authority|erase-authority|close)
-            op="anchor:idl-$sub2"; tier=2 ;;
-        esac
-        ;;
-    esac
-    ;;
-  cast)
-    case "$sub1" in
-      send|publish|mktx)
-        op="cast:$sub1"; tier=1 ;;
-      wallet)
-        case "$sub2" in
-          sign)
-            op="cast:wallet-sign"; tier=1 ;;
-          decrypt-keystore|private-key)
-            op="cast:wallet-$sub2"; tier=2 ;;
-        esac
-        ;;
-    esac
-    ;;
-  forge)
-    case "$sub1" in
-      script|create)
-        if [[ "$has_broadcast" -eq 1 ]]; then
-          op="forge:$sub1-broadcast"; tier=1
-        fi
-        ;;
-    esac
-    ;;
-esac
+sub1=""
+sub2=""
+skip_next=0
+ambiguous=0
+positionals=()
+for a in "$@"; do
+  case "$a" in
+    -u|--url|-k|--keypair|-C|--config|--rpc-url|--from|--signer|--commitment)
+      [[ "$skip_next" -eq 0 ]] && skip_next=1
+      continue
+      ;;
+    -?*)
+      if [[ -z "$sub1" && "$a" != *=* ]]; then
+        ambiguous=1
+      fi
+      continue
+      ;;
+  esac
+  positionals+=("$a")
+  if [[ "$skip_next" -eq 1 ]]; then
+    skip_next=0
+    continue
+  fi
+  if [[ -z "$sub1" ]]; then
+    sub1="$a"
+  elif [[ -z "$sub2" ]]; then
+    sub2="$a"
+  fi
+done
+
+classify "$sub1" "$sub2"
+if [[ -z "$op" && "$ambiguous" -eq 1 ]]; then
+  n="${#positionals[@]}"
+  for ((i = 0; i < n; i++)); do
+    classify "${positionals[$i]}" "${positionals[$((i + 1))]:-}"
+    [[ -n "$op" ]] && break
+  done
+fi
 
 # Safe / read-only command -> transparent passthrough.
 if [[ -z "$op" ]]; then
@@ -213,18 +232,43 @@ if [[ "$tier" -eq 1 ]]; then
   exit 1
 fi
 
-# Tier 2: requires BOTH exact TX_SIGN_OK AND single-use line in CONFIRM-SIGN.
-has_confirm=0
-if [[ "$env_ok" == "$op" && -f "$confirm_file" ]]; then
-  if grep -qxF -- "$op" "$confirm_file" 2>/dev/null; then
-    has_confirm=1
-  fi
-fi
-
-if [[ "$has_confirm" -eq 1 ]]; then
-  # Consume the FIRST matching line (single-use).
+# Tier 2: requires BOTH exact TX_SIGN_OK AND a single-use line in CONFIRM-SIGN
+# (or the short-lived HANDOFF line the PreToolUse hook leaves after consuming
+# that line for this same execution). Check-and-consume runs under a lock and
+# the command is blocked unless the rewrite succeeded.
+consume_token() {
+  local lockdir="$confirm_file.lockdir" tries=0 now tmp_cf rc
+  [[ -f "$confirm_file" ]] || return 1
+  until mkdir "$lockdir" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [[ "$tries" -gt 100 ]]; then
+      return 1
+    fi
+    if [[ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+      rmdir "$lockdir" 2>/dev/null || true
+    fi
+    sleep 0.05
+  done
+  now="$(date +%s)"
   tmp_cf="$confirm_file.tmp.$$"
-  awk -v target="$op" '!removed && $0 == target { removed = 1; next } { print }' "$confirm_file" > "$tmp_cf" 2>/dev/null && mv "$tmp_cf" "$confirm_file" 2>/dev/null || rm -f "$tmp_cf" 2>/dev/null || true
+  awk -v target="$op" -v now="$now" -F '\t' '
+    $1 == "HANDOFF" && NF == 3 && ($3 + 0) < now { next }
+    !removed && $0 == target { removed = 1; next }
+    !removed && $1 == "HANDOFF" && $2 == target && NF == 3 { removed = 1; next }
+    { print }
+    END { exit(removed ? 0 : 3) }
+  ' "$confirm_file" > "$tmp_cf" 2>/dev/null
+  rc=$?
+  if [[ "$rc" -eq 0 ]] && mv -f "$tmp_cf" "$confirm_file" 2>/dev/null; then
+    rmdir "$lockdir" 2>/dev/null || true
+    return 0
+  fi
+  rm -f "$tmp_cf" 2>/dev/null || true
+  rmdir "$lockdir" 2>/dev/null || true
+  return 1
+}
+
+if [[ "$env_ok" == "$op" ]] && consume_token; then
   log_event "OVERRIDE_T2"
   exec "$real_bin" "$@"
 fi

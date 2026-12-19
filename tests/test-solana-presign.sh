@@ -444,6 +444,11 @@ write_policy "$TMP/precip-ok.txt" 5000 REVIEW off "allowed_recipients = $OTHER_A
 run_check "22 recipient allowlisted ALLOW" 0 --policy "$TMP/precip-ok.txt" --tx "$TX"
 expect_not "22 allowlisted no P15" "P15"
 
+# 23. Parsed-inner decoding, MoveStake, CreateAccount allowlist (unit level).
+if ! python3 -I "$ROOT/tests/solana_presign_unit.py"; then
+  FAILURES=$((FAILURES + 1))
+fi
+
 echo "---"
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "ALL PASS"

@@ -443,6 +443,7 @@ def parse_system(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "program_id": program_id,
             "lamports": _u64(rest[:8]),
             "from": accounts[0],
+            "to": accounts[1] if len(accounts) >= 2 else None,
         }
     if disc == 1:  # Assign { owner }
         if len(rest) != 32 or len(accounts) < 1:
@@ -477,6 +478,7 @@ def parse_system(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "program_id": program_id,
             "lamports": _u64(rest[offset : offset + 8]),
             "from": accounts[0],
+            "to": accounts[1] if len(accounts) >= 2 else None,
         }
     if disc == 4:  # AdvanceNonceAccount
         if len(rest) != 0:
@@ -698,9 +700,19 @@ def parse_stake(data: bytes, accounts: list[bytes]) -> dict[str, object]:
             "new_authority": accounts[3],
             "auth_type": -1,
         }
-    if disc <= 16:
+    if disc in (16, 17):  # MoveStake / MoveLamports — accounts: [source, destination, authority]
+        if len(rest) != 8 or len(accounts) < 3:
+            return _unparsed(program_id)
+        return {
+            "kind": "stake_move",
+            "program_id": program_id,
+            "lamports": _u64(rest),
+            "destination": accounts[1],
+            "op": "MoveStake" if disc == 16 else "MoveLamports",
+        }
+    if disc in (0, 2, 3, 5, 7, 9, 13, 14):  # benign: init/delegate/split/deactivate/merge/...
         return _other(program_id)
-    return _unparsed(program_id)
+    return {"kind": "unrecognized", "program_id": program_id}
 
 
 def parse_bpf_upgradeable(data: bytes, accounts: list[bytes]) -> dict[str, object]:
@@ -818,6 +830,7 @@ def parse_parsed_instruction(obj: dict[str, object]) -> dict[str, object]:
                 "program_id": program_id,
                 "lamports": lamports,
                 "from": source,
+                "to": _info_pubkey(info, "destination"),
             }
         if kind_name in ("createAccount", "createAccountWithSeed"):
             lamports = _as_u64(info.get("lamports"))
@@ -829,6 +842,7 @@ def parse_parsed_instruction(obj: dict[str, object]) -> dict[str, object]:
                 "program_id": program_id,
                 "lamports": lamports,
                 "from": source,
+                "to": _info_pubkey(info, "newAccount"),
             }
         if kind_name in ("assign", "assignWithSeed"):
             account = _info_pubkey(info, "account")
@@ -843,6 +857,13 @@ def parse_parsed_instruction(obj: dict[str, object]) -> dict[str, object]:
             }
         if kind_name in ("advanceNonce", "advanceNonceAccount"):
             return {"kind": "advance_nonce", "program_id": program_id}
+        if kind_name in ("authorizeNonce", "authorizeNonceAccount"):
+            return {
+                "kind": "authorize_nonce",
+                "program_id": program_id,
+                "authority": _info_pubkey(info, "nonceAuthority"),
+                "new_authority": _info_pubkey(info, "newAuthorized", "newAuthority"),
+            }
         return {"kind": "unrecognized", "program_id": program_id}
 
     if program_id in TOKEN_PROGRAMS:
@@ -897,6 +918,44 @@ def parse_parsed_instruction(obj: dict[str, object]) -> dict[str, object]:
                 "program_id": program_id,
                 "destination": destination,
             }
+        return {"kind": "unrecognized", "program_id": program_id}
+
+    if program_id == STAKE_PROGRAM:
+        if kind_name in ("authorize", "authorizeChecked", "authorizeWithSeed", "authorizeCheckedWithSeed"):
+            return {
+                "kind": "stake_authorize",
+                "program_id": program_id,
+                "new_authority": _info_pubkey(info, "newAuthority", "newAuthorized"),
+                "auth_type": -1,
+            }
+        if kind_name == "withdraw":
+            return {
+                "kind": "stake_withdraw",
+                "program_id": program_id,
+                "lamports": _as_u64(info.get("lamports")),
+                "recipient": _info_pubkey(info, "destination"),
+                "authority": _info_pubkey(info, "withdrawAuthority"),
+            }
+        if kind_name in ("setLockup", "setLockupChecked"):
+            return {"kind": "stake_lockup", "program_id": program_id}
+        if kind_name in ("moveStake", "moveLamports"):
+            return {
+                "kind": "stake_move",
+                "program_id": program_id,
+                "lamports": _as_u64(info.get("lamports")),
+                "destination": _info_pubkey(info, "destination"),
+                "op": kind_name,
+            }
+        if kind_name in ("initialize", "initializeChecked", "delegate", "split", "deactivate",
+                         "merge", "getMinimumDelegation", "deactivateDelinquent"):
+            return _other(program_id)
+        return {"kind": "unrecognized", "program_id": program_id}
+
+    if program_id == BPF_UPGRADEABLE_LOADER:
+        if kind_name in ("upgrade", "setAuthority", "setAuthorityChecked", "close"):
+            return {"kind": "bpf_danger", "program_id": program_id, "op": kind_name}
+        if kind_name in ("initializeBuffer", "write", "deployWithMaxDataLen", "extendProgram", "extendProgramChecked"):
+            return _other(program_id)
         return {"kind": "unrecognized", "program_id": program_id}
 
     return _other(program_id)
@@ -1195,6 +1254,13 @@ def _consider(
             "REVIEW",
             "P11",
             "stake withdraw sends SOL to an address other than the signer",
+        )
+    if kind == "stake_move" and parsed.get("destination") != policy.signer:
+        _add(
+            reasons,
+            "REVIEW",
+            "P11",
+            f"stake {parsed.get('op')} moves stake or lamports to another stake account",
         )
     if kind == "stake_lockup":
         _add(
@@ -1710,6 +1776,8 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
     if message.lookups and not alt_resolved:
         _add(reasons, "REVIEW", "ALT", "lookup tables not resolved")
 
+    # Solana charges fees to the first account (the fee payer) only.
+    signer_pays_fee = bool(message.accounts) and message.accounts[0] == policy.signer
     cu_price = int(flow.get("cu_price") or 0)
     cu_limit_raw = flow.get("cu_limit")
     if cu_price > 0:
@@ -1732,7 +1800,7 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
             "P14",
             f"priority fee {priority_fee_lamports} lamports exceeds max_priority_fee_lamports {policy.max_priority_fee_lamports}",
         )
-    elif priority_fee_lamports > policy.max_outflow_lamports:
+    elif signer_pays_fee and priority_fee_lamports > policy.max_outflow_lamports:
         _add(
             reasons,
             "BLOCK",
@@ -1762,7 +1830,8 @@ def evaluate(tx_text: str, policy: Policy, rpc_flag: str | None) -> dict[str, ob
         token_pairs = flow["tokens"]
         if not isinstance(lamports_value, int) or not isinstance(token_pairs, list):
             raise RuntimeError("outflow accumulator")
-        lamports = lamports_value + priority_fee_lamports
+        fee_on_signer = priority_fee_lamports if signer_pays_fee else 0
+        lamports = lamports_value + fee_on_signer
         known_tokens, unknown_tokens = _aggregate_tokens(token_pairs)
         source = "static_lower_bound"
 

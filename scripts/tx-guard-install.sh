@@ -53,9 +53,11 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "Uninstalling tx-guard shims from $BIN_DIR"
   for t in "${TOOLS[@]}"; do
     dst="$BIN_DIR/$t"
-    if [[ -e "$dst" || -L "$dst" ]]; then
+    if [[ -L "$dst" && "$(readlink "$dst")" == "$BIN_DIR/.tx-guard-shim.sh" ]]; then
       echo "  - removing $dst"
       [[ "$DRY" -eq 1 ]] || rm -f "$dst"
+    elif [[ -e "$dst" || -L "$dst" ]]; then
+      echo "  = leaving $dst (not a tx-guard link)"
     fi
   done
   if [[ -f "$BIN_DIR/.tx-guard-shim.sh" ]]; then
@@ -77,9 +79,18 @@ echo "Installing tx-guard shims -> $BIN_DIR"
 for t in "${TOOLS[@]}"; do
   [[ -z "$t" ]] && continue
   dst="$BIN_DIR/$t"
+  if [[ -L "$dst" && "$(readlink "$dst")" == "$BIN_DIR/.tx-guard-shim.sh" ]]; then
+    echo "  = $dst already links to .tx-guard-shim.sh"
+    continue
+  fi
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    echo "tx-guard-install: refusing to replace existing $dst (not a tx-guard link)." >&2
+    echo "  Pick a dedicated --bin-dir that precedes the real CLI on PATH." >&2
+    exit 1
+  fi
   echo "  + $dst -> .tx-guard-shim.sh"
   if [[ "$DRY" -eq 0 ]]; then
-    ln -sf "$BIN_DIR/.tx-guard-shim.sh" "$dst"
+    ln -s "$BIN_DIR/.tx-guard-shim.sh" "$dst"
   fi
 done
 

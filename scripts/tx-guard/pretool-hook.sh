@@ -43,31 +43,72 @@ if not cmd.strip():
 env_override = os.environ.get("TX_SIGN_OK_ENV", "")
 confirm_file = os.environ.get("CONFIRM_FILE_ENV", "")
 
-def confirm_has(target):
-    if not confirm_file or not os.path.isfile(confirm_file):
-        return False
-    try:
-        with open(confirm_file, encoding="utf-8") as f:
-            return any(line.rstrip("\n") == target for line in f)
-    except Exception:
-        return False
+import time
 
-def confirm_consume(target):
+LOCK_STALE_SECS = 30
+HANDOFF_SECS = 120
+
+
+def _lock():
+    lockdir = confirm_file + ".lockdir"
+    for _ in range(100):
+        try:
+            os.mkdir(lockdir)
+            return lockdir
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(lockdir).st_mtime > LOCK_STALE_SECS:
+                    os.rmdir(lockdir)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.05)
+        except OSError:
+            return None
+    return None
+
+
+def confirm_take(target):
+    """Atomically consume one CONFIRM-SIGN line for target and leave a short-lived
+    HANDOFF line so the PATH shim (same execution) accepts it once. Returns True
+    only when the line was removed and the file rewrite succeeded."""
     if not confirm_file or not os.path.isfile(confirm_file):
-        return
+        return False
+    lockdir = _lock()
+    if lockdir is None:
+        return False
     try:
+        now = int(time.time())
         with open(confirm_file, encoding="utf-8") as f:
-            lines = f.readlines()
+            lines = f.read().splitlines()
         kept, removed = [], False
         for line in lines:
-            if not removed and line.rstrip("\n") == target:
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0] == "HANDOFF":
+                try:
+                    if int(parts[2]) < now:
+                        continue
+                except ValueError:
+                    continue
+            if not removed and line == target:
                 removed = True
                 continue
             kept.append(line)
-        with open(confirm_file, "w", encoding="utf-8") as f:
-            f.writelines(kept)
+        if not removed:
+            return False
+        kept.append(f"HANDOFF\t{target}\t{now + HANDOFF_SECS}")
+        tmp = f"{confirm_file}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(x + "\n" for x in kept))
+        os.replace(tmp, confirm_file)
+        return True
     except Exception:
-        pass
+        return False
+    finally:
+        try:
+            os.rmdir(lockdir)
+        except OSError:
+            pass
 
 def check_override(op, tier, inline_ok):
     tok = inline_ok or env_override
@@ -75,10 +116,7 @@ def check_override(op, tier, inline_ok):
         return False
     if tier == 1:
         return True
-    if confirm_has(op):
-        confirm_consume(op)
-        return True
-    return False
+    return confirm_take(op)
 
 RPC_NET_RE = re.compile(r"\b(?:curl|wget|http|xh|fetch|python3?|node)\b", re.IGNORECASE)
 RPC_METHOD_RE = re.compile(
@@ -95,44 +133,55 @@ if RPC_NET_RE.search(cmd) and RPC_METHOD_RE.search(cmd):
     if not check_override(op, 2, global_inline_ok):
         out(f"BLOCK\t2\t{op}\traw JSON-RPC signing or transaction broadcast detected")
 
-KEYPAIR_READ_RE = re.compile(
-    r"\b(?:cat|head|tail|less|more|base64|xxd|od|hexdump|strings|cp|scp|rsync|curl|wget|nc|ncat)\b"
-    r"[^;&|]*(?:"
-    r"\.config/solana/id\.json|"
+KEYPAIR_REF_RE = re.compile(
+    r"(?:"
+    r"\.config/solana/[^\s;&|'\"]*\.json|"
     r"solana[^\s;&|]*id\.json|"
     r"\$SOLANA_KEYPAIR(?:_PATH)?\b|"
     r"\$\{SOLANA_KEYPAIR(?:_PATH)?\}|"
     r"\$ANCHOR_WALLET\b|"
-    r"\$\{ANCHOR_WALLET\}"
+    r"\$\{ANCHOR_WALLET\}|"
+    r"\.foundry/keystores"
     r")"
 )
-if KEYPAIR_READ_RE.search(cmd):
-    op = "keypair:access"
-    if not check_override(op, 2, global_inline_ok):
-        out(f"BLOCK\t2\t{op}\tdirect access or exfiltration of Solana keypair file")
 
 def classify_cli(tool, args):
     if any(a in ("-h", "--help", "--version", "-V") for a in args):
         return None, 0
     sub1, sub2 = "", ""
-    has_broadcast = False
+    has_broadcast = "--broadcast" in args
     skip_next = False
+    ambiguous = False
+    positionals = []
     for a in args:
+        if a.startswith("-") and a != "-":
+            if not skip_next and a in ("-u", "--url", "-k", "--keypair", "-C", "--config", "--rpc-url", "--from", "--signer", "--commitment"):
+                skip_next = True
+            elif not sub1 and "=" not in a:
+                # Unknown flag before the subcommand: it may take a value, so
+                # the guarded subcommand could sit anywhere in the tail.
+                ambiguous = True
+            continue
+        positionals.append(a)
         if skip_next:
             skip_next = False
-            continue
-        if a == "--broadcast":
-            has_broadcast = True
-            continue
-        if a in ("-u", "--url", "-k", "--keypair", "-C", "--config", "--rpc-url", "--from", "--signer", "--commitment"):
-            skip_next = True
-            continue
-        if a.startswith("-"):
             continue
         if not sub1:
             sub1 = a
         elif not sub2:
             sub2 = a
+    op, tier = _classify_subs(tool, sub1, sub2, has_broadcast)
+    if op or not ambiguous:
+        return op, tier
+    for idx, p in enumerate(positionals):
+        nxt = positionals[idx + 1] if idx + 1 < len(positionals) else ""
+        op, tier = _classify_subs(tool, p, nxt, has_broadcast)
+        if op:
+            return op, tier
+    return None, 0
+
+
+def _classify_subs(tool, sub1, sub2, has_broadcast):
 
     if tool == "solana":
         if sub1 in ("transfer", "withdraw-from-nonce-account", "new-nonce",
@@ -178,8 +227,29 @@ def classify_cli(tool, args):
 
 TOOLS = {"solana", "spl-token", "anchor", "cast", "forge"}
 
-segments = re.split(r"(?:&&|\|\||[;|\n])", cmd)
-queue = list(segments)
+SPLIT_RE = re.compile(r"(?:&&|\|\||[;|&\n])")
+SUBST_RE = re.compile(r"\$\(([^()]*(?:\([^()]*\)[^()]*)*)\)|`([^`]*)`|[<>]\(([^()]*)\)")
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+
+
+def expand(text):
+    """Split a command into segments, including the bodies of $(...),
+    backticks and process substitutions so nested commands are classified."""
+    found = []
+    for m in SUBST_RE.finditer(text):
+        body = next(g for g in m.groups() if g is not None)
+        found.extend(expand(body))
+    found.extend(SPLIT_RE.split(text))
+    return found
+
+
+# A pipe straight into a shell's stdin runs text the hook cannot inspect.
+if re.search(r"\|\s*(?:sudo\s+)?(?:/[^\s|]*/)?(?:ba|z|da|k)?sh\b(?!\s+-c)\s*(?:-[a-z]+\s*)*(?:$|[;&|)])", cmd):
+    op = "shell:pipe-exec"
+    if not check_override(op, 1, global_inline_ok):
+        out(f"BLOCK\t1\t{op}\tpiping text into a shell hides the command from the guard")
+
+queue = expand(cmd)
 while queue:
     seg = queue.pop(0).strip()
     if not seg:
@@ -187,7 +257,7 @@ while queue:
     try:
         toks = shlex.split(seg, comments=True)
     except ValueError:
-        if re.search(r"\b(?:solana|spl-token|anchor|cast|forge)\b", seg):
+        if re.search(r"\b(?:solana|spl-token|anchor|cast|forge)\b", seg) or KEYPAIR_REF_RE.search(seg):
             out("BLOCK\t2\thook:parse\tunparseable shell segment mentioning blockchain CLI")
         continue
     if not toks:
@@ -210,11 +280,20 @@ while queue:
     bin_tok = toks[i]
     base = os.path.basename(bin_tok)
     rest = toks[i + 1 :]
-    if base in ("bash", "sh", "zsh") and "-c" in rest:
+    if base in SHELLS and "-c" in rest:
         cidx = rest.index("-c")
         if cidx + 1 < len(rest):
-            queue.extend(re.split(r"(?:&&|\|\||[;|\n])", rest[cidx + 1]))
+            queue.extend(expand(rest[cidx + 1]))
         continue
+    if base == "eval":
+        queue.extend(expand(" ".join(rest)))
+        continue
+    if base not in TOOLS and KEYPAIR_REF_RE.search(seg):
+        safe_keygen = base == "solana-keygen" and rest[:1] in (["pubkey"], ["verify"])
+        if not safe_keygen:
+            op = "keypair:access"
+            if not check_override(op, 2, seg_inline or global_inline_ok):
+                out(f"BLOCK\t2\t{op}\tcommand references a wallet keypair file or variable")
     if base in TOOLS:
         op, tier = classify_cli(base, rest)
         if op:

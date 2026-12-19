@@ -12,7 +12,8 @@ All notable changes to this project are documented here. This project adheres to
 - **scan-content: `WALLET_COERCE` (CRITICAL).** Negation-aware detection of content that coerces an agent into signing, exporting keys or draining wallets.
 - **vet-incoming: section 6d.** Wallet and keypair access checks for incoming repos and skills.
 - **docs:** `references/blockchain-signing-security.md` threat reference (2025–2026 incidents).
-- **tests:** `tests/test-tx-guard.sh` (35 assertions).
+- **review hardening (PR #7):** tx-guard inspects `$(...)`, backticks, process substitution and `eval`, blocks piping text into a bare shell, blocks any non-CLI command that references a keypair file or variable (Python, `dd`, etc.), and scans every positional pair when an unknown flag precedes the subcommand (`spl-token --program-id X transfer`, `forge --fork-url X script --broadcast`). Tier-2 tokens are consumed under a lock and fail closed; the hook hands off a 120 s single-use token so hook + shim approve one execution once. The installer refuses to replace existing binaries and uninstall removes only its own links. solana-presign decodes Stake/BPF/System in parsed inner instructions, flags `MoveStake`/`MoveLamports` (REVIEW), applies `allowed_recipients` to `CreateAccount*`, and charges priority fees only when the policy signer is the fee payer.
+- **tests:** `tests/test-tx-guard.sh` (55 assertions) and `tests/solana_presign_unit.py`.
 
 ## 0.4.0 — 2026-12-19
 
