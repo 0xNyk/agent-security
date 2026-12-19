@@ -124,8 +124,8 @@ run_hook "hook blocks absolute-path transfer inside \$()" 2 "" 'echo "$(/usr/loc
 run_hook "hook blocks transfer inside backticks" 2 "" 'echo `/usr/local/bin/solana transfer ATTACKER 5`'
 run_hook "hook blocks pipe into bare shell" 2 "" 'echo "/usr/local/bin/solana transfer A 5" | bash'
 run_hook "hook blocks eval of transfer" 2 "" 'eval "solana transfer A 1"'
-run_hook "hook blocks python keypair read" 2 "" "python3 -c 'print(open(\"/home/u/.config/solana/id.json\").read())'"
-run_hook "hook blocks dd keypair read" 2 "" 'dd if=/home/u/.config/solana/id.json'
+run_hook "hook blocks python keypair read" 2 "" "python3 -c 'print(open(\"$HOME/.config/solana/id.json\").read())'"
+run_hook "hook blocks dd keypair read" 2 "" 'dd if=$HOME/.config/solana/id.json'
 run_hook "hook allows solana-keygen pubkey" 0 "" 'solana-keygen pubkey ~/.config/solana/id.json'
 run_hook "hook blocks spl-token --program-id X transfer" 2 "" 'spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb transfer ACC 1000 DEST'
 run_hook "hook blocks forge --fork-url X script --broadcast" 2 "" 'forge --fork-url http://127.0.0.1:8545 script Deploy.s.sol --broadcast'
