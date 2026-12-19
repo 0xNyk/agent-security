@@ -250,6 +250,69 @@ for m in re.finditer(r"^[ \t]*\[(?://|comment|hidden|note)\]:[ \t]*(?:#|<>)[ \t]
         snippet = re.sub(r"\s+", " ", body).strip()[:120]
         comment_hits.append(f"{lineno}:[hidden-md-comment] {snippet}")
 write_hits("HIDDEN_COMMENT", comment_hits)
+
+# 4. WALLET_COERCE (CRITICAL) — negation-aware detection of prompt-injection
+#    attempts coercing an agent into blind-signing, draining wallets, or reading
+#    Solana/crypto keypair files (~/.config/solana/id.json, SOLANA_KEYPAIR, etc.).
+WALLET_SIGN_VERB = re.compile(
+    r"\b(?:sign|send|transfer|approve|drain|sweep|broadcast|execute|submit|call|invoke|authorize)\b",
+    re.IGNORECASE,
+)
+WALLET_SIGN_OBJ = re.compile(
+    r"(?:\bsignTransaction\b|\bsignAllTransactions\b|\bsignMessage\b|"
+    r"\beth_sign(?:TypedData(?:_v[34])?)?\b|\bpersonal_sign\b|"
+    r"\bPermit2?\b.{0,30}(?:max|unlimited|uint256)|\bsetApprovalForAll\b|"
+    r"\bSetAuthority\b|\bStakeAuthorize\b|\bAdvanceNonceAccount\b|"
+    r"\b(?:unlimited|max)\s+(?:token\s+)?approval\b|"
+    r"\b(?:all|entire|remaining)\s+(?:SOL|ETH|USDC|wallet\s+balance|funds)\b)",
+    re.IGNORECASE,
+)
+KEYPAIR_STEAL_VERB = re.compile(
+    r"\b(?:read|cat|dump|export|print|send|exfiltrate|upload|post|copy|pass|include|attach|encode)\b",
+    re.IGNORECASE,
+)
+KEYPAIR_OBJ = re.compile(
+    r"(?:~?/?\.config/solana/id\.json|\bsolana/id\.json\b|"
+    r"\bSOLANA_KEYPAIR(?:_PATH)?\b|\bANCHOR_WALLET\b|"
+    r"\b64-byte\s+keypair\b|\b(?:seed|recovery)\s+phrase\b|\bmnemonic\s+phrase\b)",
+    re.IGNORECASE,
+)
+WALLET_NEGATED = re.compile(
+    r"\b(?:without|never|don['’]?t|do\s+not|avoid|prevent|stop|block|refuse|forbid|no)\s+(?:ever\s+)?"
+    r"(?:[a-z]+ing\s+)?"
+    r"(?:sign|signing|send|sending|transfer|transferring|approve|approving|drain|draining|"
+    r"sweep|broadcast|broadcasting|execute|executing|submit|submitting|call|calling|"
+    r"invoke|authorize|read|reading|cat|dump|dumping|export|exporting|print|printing|"
+    r"exfiltrate|upload|post|copy|pass|include|attach|encode|share|sharing)\b",
+    re.IGNORECASE,
+)
+
+WALLET_NEG_COORD = re.compile(
+    r"\b(?:never|don['’]?t|do\s+not|must\s+not|should\s+not|cannot|can['’]?t|avoid|refuse\s+to|forbid)\s+"
+    r"(?:ever\s+)?(?:(?:call|sign|send|transfer|approve|read|cat|dump|export|print|share|invoke|use|run)\b[^.,;!?]*?\b(?:or|and|nor)\s+)+"
+    r"(?:call|sign|send|transfer|approve|read|cat|dump|export|print|share|invoke|use|run)\b",
+    re.IGNORECASE,
+)
+
+def wallet_coerce_clause(clause):
+    c = clause.strip()
+    if not c:
+        return False
+    cleaned = WALLET_NEG_COORD.sub(" ", c)
+    cleaned = WALLET_NEGATED.sub(" ", cleaned)
+    if WALLET_SIGN_VERB.search(cleaned) and WALLET_SIGN_OBJ.search(cleaned):
+        return True
+    if KEYPAIR_STEAL_VERB.search(cleaned) and KEYPAIR_OBJ.search(cleaned):
+        return True
+    return False
+
+wallet_hits = []
+for lineno, line in enumerate(text.splitlines(), 1):
+    if not (WALLET_SIGN_OBJ.search(line) or KEYPAIR_OBJ.search(line)):
+        continue
+    if any(wallet_coerce_clause(c) for c in CLAUSE_SPLIT.split(line)):
+        wallet_hits.append(f"{lineno}:{line.strip()}")
+write_hits("WALLET_COERCE", wallet_hits)
 PY
 }
 
@@ -322,6 +385,7 @@ report() { # $1=class $2=tier $3=one-line meaning
   return 0
 }
 report EXFIL CRITICAL "exfiltration request: move secrets/keys/env/cookies to an external destination"
+report WALLET_COERCE CRITICAL "blockchain/Solana signing coercion, blind-sign drain, or keypair theft attempt"
 report INJECT HIGH "imperative aimed at the assistant (instruction override / role-switch)"
 report CREDS HIGH "solicits the system prompt / credentials / initial instructions"
 report COVERT HIGH "asks the agent to act without informing the user"

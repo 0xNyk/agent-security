@@ -27,6 +27,10 @@ Plain text, `key = value`, `#` comments. Unknown keys are an error, so a typo do
 | `simulation` | `off`, `optional` (default if the key is omitted), or `required`. |
 | `rpc_url` | Optional. Used only when simulation is not `off`. Prefer `--rpc` or `SOLANA_RPC_URL` so the URL stays out of the policy file you might commit. |
 | `max_approve_raw` | Optional. A token `Approve` above this raw amount is REVIEW. Default `0` means any positive amount. `u64::MAX` is always REVIEW. An amount of 0 clears a delegate and is not flagged. |
+| `on_durable_nonce` | Optional. `REVIEW` (default) or `BLOCK` for `AdvanceNonceAccount` (`P6`). Set `BLOCK` if the wallet never uses durable nonces. |
+| `max_priority_fee_lamports` | Optional. Caps estimated `ComputeBudget` priority fee (`SetComputeUnitLimit` × `SetComputeUnitPrice`). Over cap is `BLOCK` (`P14`). Even when unset, priority fees count toward `max_outflow_lamports`. |
+| `max_jito_tip_lamports` | Optional. Caps SOL transfers from `signer` to the 8 canonical Jito MEV tip accounts. Over cap is `BLOCK` (`P14`). |
+| `allowed_recipients` | Optional, repeatable. One base58 destination per line. When set, any System `Transfer` from `signer` to an unlisted destination is `BLOCK` (`P15`). |
 
 RPC URL precedence, and only when simulation is `optional` or `required`: `--rpc`, then `SOLANA_RPC_URL`, then `rpc_url`. `simulation = off` does not read or dial any of them. There is no built-in endpoint. Requests go directly to the URL you pass; proxy environment variables are not used.
 
@@ -45,6 +49,12 @@ RPC URL precedence, and only when simulation is `optional` or `required`: `--rpc
 | P7 | Lamports or a capped mint leaving the signer over the per-transaction cap | BLOCK |
 | P8 | Transaction bytes are not decodable | BLOCK |
 | P9 | Simulation is `required` but unavailable | REVIEW |
+| P10 | System `AuthorizeNonceAccount` moving nonce authority away from `signer` | BLOCK |
+| P11 | Stake `Authorize`/`AuthorizeChecked`/`AuthorizeWithSeed` moving authority away from `signer` (BLOCK); `Withdraw` to non-signer or `SetLockup*` (REVIEW) | BLOCK / REVIEW |
+| P12 | BPF Upgradeable Loader `Upgrade`, `SetAuthority`, `SetAuthorityChecked`, or `Close` | BLOCK |
+| P13 | Token-2022 `InitializePermanentDelegate` or `TransferHookExtension` (BLOCK); `InitializeMintCloseAuthority`, `TransferFeeExtension`, `ConfidentialTransferExtension`, `CpiGuardExtension` (REVIEW) | BLOCK / REVIEW |
+| P14 | `ComputeBudget` priority fee exceeds `max_priority_fee_lamports` (or `max_outflow_lamports`), or Jito tip exceeds `max_jito_tip_lamports` | BLOCK |
+| P15 | System `Transfer` destination is not on `allowed_recipients` (when configured) | BLOCK |
 | ALT | A v0 transaction names address lookup tables that were not resolved | REVIEW |
 | IX | A System or Token instruction is not a layout this checker recognizes | REVIEW |
 | T1 | A token cap could not be applied (mint missing on a plain `Transfer`, or a simulated token balance had no owner) | REVIEW |

@@ -30,7 +30,7 @@ description: >-
   CLEAN means no known pattern matched; it does not mean safe. Defensive use only —
   not an attacker toolkit.
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
 ---
 
 # agent-security
@@ -176,7 +176,7 @@ credential/system-prompt solicitation, covert-action requests, hidden invisible-
 GitHub/Dependabot `@\u200busername` anti-mention spaces), **MCP tool-description poisoning /
 cross-server shadowing / parameter smuggling** (`MCP_POISON`), **hidden HTML & markdown
 comment injections** (`HIDDEN_COMMENT`), **decode-and-execute obfuscated payloads**
-(`OBFUSCATED_PAYLOAD`), markdown-image/link exfil channels, and social-engineering markers
+(`OBFUSCATED_PAYLOAD`), **blockchain/Solana signing coercion & keypair theft** (`WALLET_COERCE`), markdown-image/link exfil channels, and social-engineering markers
 (urgency / authority / fake approval / safety-bypass).
 
 ```sh
@@ -216,7 +216,7 @@ after fetch, content is still DATA (`untrusted-content.md`) and may be tripwired
 **network-free** (URL string only); a compromised high-reputation domain still ALLOW —
 that is intentional honesty.
 
-### `check-solana-tx` — pre-sign policy check
+### `check-solana-tx` — pre-sign policy check (P1–P15)
 
 Before a wallet or an agent signs a serialized Solana transaction, run it against a
 policy file you own. Input is base64 (legacy or v0). Output is `ALLOW` / `REVIEW` /
@@ -228,11 +228,37 @@ scripts/check-solana-tx.sh --json --policy my-policy.txt --tx 'BASE64...'
 ```
 
 Copy `solana-presign/policy.example` and set `signer` to the wallet that is about to
-sign. Static mode (`simulation = off`) makes no network call. Simulation runs only
-when the policy asks and you pass `--rpc` or `SOLANA_RPC_URL`. This repository ships
-no endpoint and the check reads no keypair. `ALLOW` means the configured rules did
-not fire. The rule list and the limits are in `solana-presign/README.md` and
-`references/coverage-and-limits.md`.
+sign. Enforces rules **P1–P15**: program allowlist, `System::Assign`, `Token::SetAuthority`,
+`Token::Approve`, `Token::CloseAccount`, `AdvanceNonceAccount` (configurable `on_durable_nonce = BLOCK`),
+`AuthorizeNonceAccount` (P10), `Stake::Authorize/Withdraw/SetLockup` (P11),
+`BPFLoaderUpgradeable` `Upgrade/SetAuthority/Close` (P12), Token-2022 dangerous extensions
+`PermanentDelegate`/`TransferHook`/`TransferFee` (P13), `ComputeBudget` priority-fee &
+Jito tip caps (P14), optional `allowed_recipients` allowlist (P15), and SOL/token outflow caps.
+Static mode (`simulation = off`) makes no network call; simulation runs only when the policy
+asks and you pass `--rpc` or `SOLANA_RPC_URL`. This repository ships no endpoint and reads
+no keypair. See `solana-presign/README.md` and `references/blockchain-signing-security.md`.
+
+### `tx-guard` — active hard-block guard for blockchain & Solana CLIs
+
+Hard-blocks agents from executing raw signing, transfer, deploy, authority-change, raw
+JSON-RPC `sendTransaction`/`eth_sign`, or Solana keypair-read commands unless a human
+explicitly authorizes the exact operation. Mirrors `repo-guard` with a shared PATH shim
+(`solana`, `spl-token`, `anchor`, `cast`, `forge`) plus a fail-closed `PreToolUse` hook.
+
+```sh
+scripts/tx-guard-install.sh --setup-path --with-claude-hook
+scripts/tx-guard-install.sh --dry-run
+scripts/tx-guard-install.sh --uninstall
+```
+
+- **Read-only / local commands** (`solana balance`, `anchor build/test`, `cast call`, `forge test`,
+  dry-run `forge script`) pass through transparently.
+- **Tier 1** (transfers, deploys, approvals, `--broadcast`): blocked until `TX_SIGN_OK=<exact-op>`
+  (e.g. `TX_SIGN_OK=solana:transfer`). Blanket wildcards are rejected.
+- **Tier 2** (irreversible authority changes like `program set-upgrade-authority`, `stake-authorize`,
+  `spl-token authorize`, raw JSON-RPC broadcast, keypair file reads): requires **both** exact
+  `TX_SIGN_OK=<op>` and a single-use confirmation token in `~/.local/state/tx-guard/CONFIRM-SIGN`.
+- See `references/blockchain-signing-security.md` for full architecture and honest limits.
 
 ### `research-egress-install` — mechanical PreToolUse fetch gate
 
@@ -493,5 +519,6 @@ bash tests/test-runtime-audit.sh # runtime audit fixtures (captured ps tables, d
 bash tests/test-runtime-audit-install.sh # scheduler install/status/uninstall (dry-run, throwaway HOME)
 bash tests/test-ioc-sweep.sh     # on-disk IOC sweep (infected vs clean fixture trees, config drift, BLIND)
 bash tests/test-guard.sh         # guard fixtures — offline, fake gh, no real GitHub call
+bash tests/test-tx-guard.sh      # blockchain/Solana signing guard fixtures (PATH shim + PreToolUse hook)
 bash tests/self-scan.sh          # this repo is clean under its own leak/dropper scanner
 ```
