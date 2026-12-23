@@ -108,21 +108,25 @@ rm -rf "$WORK/.git" 2>/dev/null
   cd "$WORK" || exit 1
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git init -q 2>/dev/null
   git config user.email vet@example.com; git config user.name vet; git config commit.gpgsign false
-  git add -A 2>/dev/null
+  # -f: the target's own .gitignore must not choose what gets scanned.
+  git add -A -f -- . ':(exclude,glob)**/node_modules/**' 2>/dev/null
 )
 ENGINE_OUT="$(cd "$WORK" && AGENT_SECURITY_MARKERS=/dev/null bash "$SCAN_REPO" --all --markers /dev/null 2>&1)"
 ENGINE_CRIT="$(grep -oE 'CRITICAL [0-9]+' <<<"$ENGINE_OUT" | tail -1 | awk '{print $2}')"
 ENGINE_MAJOR="$(grep -oE 'MAJOR [0-9]+' <<<"$ENGINE_OUT" | tail -1 | awk '{print $2}')"
-ENGINE_CRIT="${ENGINE_CRIT:-0}"; ENGINE_MAJOR="${ENGINE_MAJOR:-0}"
-if [[ "$ENGINE_CRIT" -gt 0 ]]; then
+if [[ -z "$ENGINE_CRIT" ]]; then
+  crit "scan-repo engine stopped before its summary — the target was NOT fully scanned:"
+  tail -3 <<<"$ENGINE_OUT" | sed 's/^/         /'
+elif [[ "$ENGINE_CRIT" -gt 0 ]]; then
   crit "scan-repo engine: $ENGINE_CRIT CRITICAL (dropper/secret/invisible-unicode) — see detail:"
   awk '/^\[(SECRET|DROPPER|WORM|INVISIBLE_UNICODE)/{show=1; print; next} /^\[|^---/{show=0} show && NF{print}' <<<"$ENGINE_OUT" \
     | head -16 | sed 's/^/         /'
-elif [[ "$ENGINE_MAJOR" -gt 0 ]]; then
+elif [[ "${ENGINE_MAJOR:-0}" -gt 0 ]]; then
   med "scan-repo engine: $ENGINE_MAJOR MAJOR (paths/infra/personal) — usually benign in third-party code, review"
 else
   note "scan-repo engine: clean (no dropper/secret/unicode shapes)"
 fi
+ENGINE_CRIT="${ENGINE_CRIT:-0}"; ENGINE_MAJOR="${ENGINE_MAJOR:-0}"
 
 # Helper: list files, skipping heavy/binary dirs.
 files() { find "$DIR" -type f \

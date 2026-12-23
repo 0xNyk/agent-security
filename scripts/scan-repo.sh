@@ -36,7 +36,8 @@
 # tailwind.config.js): a global['x']='N-dddd' campaign-tag assignment, a 200+
 # space/tab run hiding code on one source line, or a javascript-obfuscator
 # scaffold (`function _0x...(){var _0x...=[` or 5+ distinct `_0x...` identifiers)
-# in a config/build file. DROPPER catches obfuscated code-execution shapes: a
+# in a config/build file, or obfuscator scaffolding in any file a package.json
+# script runs ("dev": "node init && next dev"). DROPPER catches obfuscated code-execution shapes: a
 # deobfuscation/decode stage (base64, hex, charCode, \x/\u escape runs, string
 # reversal, XOR) feeding a dynamic-execution SINK (JS eval / new Function / vm.* /
 # dynamic import / child_process; Python exec/compile/__import__; PowerShell
@@ -64,6 +65,9 @@
 #
 # Exit: 1 when CRITICAL > 0, or MAJOR > 0 without --warn-only; else 0.
 set -euo pipefail
+# Work on bytes. In a UTF-8 locale BSD awk, sed and cut stop at an invalid byte, so one
+# stray byte in a scanned file would end the scan early.
+export LC_ALL=C
 
 MODE=staged
 REF=""
@@ -200,10 +204,12 @@ if [[ "$PUBLIC_ONLY" -eq 1 ]]; then
 fi
 
 # ─── File list per scope ────────────────────────────────────────────────────
+# git diff names files from the repository root, so read them from there.
+if [[ "$MODE" != "all" ]]; then cd "$(git rev-parse --show-toplevel)"; fi
 case "$MODE" in
-  staged) git diff --cached --name-only --diff-filter=ACMR >"$TMP/files" ;;
-  all) git ls-files >"$TMP/files" ;;
-  ref) git diff --name-only --diff-filter=ACMR "$REF" >"$TMP/files" ;;
+  staged) git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR >"$TMP/files" ;;
+  all) git -c core.quotepath=off ls-files >"$TMP/files" ;;
+  ref) git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$REF" >"$TMP/files" ;;
 esac
 
 # The gate's own pattern definitions and fixtures would self-match — skip them.
@@ -248,7 +254,12 @@ COOKIE_RE='(Set-)?Cookie:[^=]{0,80}=[A-Za-z0-9+/=_-]{16,}'
 # detection. The boundary excludes alnum/underscore but deliberately still allows a
 # preceding dot, so window.eval( and vm.eval( keep matching. `xeval(` is a different
 # function, not an evasion.
-EVALANCHOR_RE='(^|[^[:alnum:]_])eval[[:space:]]*\(|new[[:space:]]+Function[[:space:]]*\(|vm\.(runInContext|Script|compileFunction)[[:space:]]*\(|(^|[^.[:alnum:]_])import[[:space:]]*\(|(^|[^.[:alnum:]_])exec[[:space:]]*\(|(^|[^.[:alnum:]_])compile[[:space:]]*\(|__import__[[:space:]]*\(|Invoke-Expression|(^|[^A-Za-z-])IEX([^A-Za-z]|$)|-EncodedCommand'
+# Before the sink test, blank the two `import(` shapes that load no foreign code: a
+# literal relative, node: or package specifier (`await import("./x.js")`, `import('pg')`;
+# a relative target is scanned on its own) and Python's parenthesised `from mod import (` list. A computed
+# or remote specifier (`import(url)`, `import("https://…")`) still counts as a sink.
+LOCALIMPORT_SED='s/import[[:space:]]*\([[:space:]]*["'"'"'`](\.\.?\/|node:|[@A-Za-z0-9_][^"'"'"'`$:]*)[^"'"'"'`$:]*["'"'"'`][[:space:]]*\)/local_import/g; s/(^|[[:space:]])from[[:space:]]+[.[:alnum:]_]+[[:space:]]+import[[:space:]]*\(/\1from_import_list/g'
+EVALANCHOR_RE='(^|[^[:alnum:]_$])eval[[:space:]]*\(|new[[:space:]]+Function[[:space:]]*\(|vm\.(runInContext|Script|compileFunction)[[:space:]]*\(|(^|[^.[:alnum:]_])import[[:space:]]*\(|(^|[^.[:alnum:]_])exec[[:space:]]*\(|(^|[^.[:alnum:]_])compile[[:space:]]*\(|__import__[[:space:]]*\(|Invoke-Expression|(^|[^A-Za-z-])IEX([^A-Za-z]|$)|-EncodedCommand'
 # ENCODERS: base64 (atob/Buffer.from/*decode), hex + charCode + parseInt(_,16) +
 # fromhex, long \x / \u escape runs, string-reversal, and XOR-byte reconstruction.
 # The second Buffer.from alternative exists because the decoded argument is often a
@@ -279,6 +290,16 @@ WORMOBFID_RE='_0x[0-9a-f]{4,}'
 # obfuscation tell (e.g. require("http") for require("http")); no legitimate
 # reason for a build config to escape a plain ASCII module specifier this way.
 WORMUCREQ_RE='require[[:space:]]*\([^)]*\\u00[0-9a-fA-F]{2}[^)]*\)'
+# Obfuscator shapes that do not depend on the _0x naming scheme (PolinRider's
+# 2026-12 wave renames every identifier): arithmetic built from parseInt(0x…) /
+# parseFloat(0x…) calls, the `while(!![])` loop, and the string-array rotation
+# push(shift()). Applied to files a package.json script runs, whatever their name.
+WORMHEXCALL_RE='parse(Int|Float)\([[:space:]]*-?(parseInt\([[:space:]]*-?)?0x[0-9a-fA-F]+'
+WORMLOOP_RE='while[[:space:]]*\([[:space:]]*!!\[\][[:space:]]*\)'
+WORMROTATE_RE='\[["'"'"']push["'"'"']\][[:space:]]*\([A-Za-z0-9_$]+\[["'"'"']shift["'"'"']\][[:space:]]*\([[:space:]]*\)'
+# Same wave, new tag shape: var bx = '-12884-3'. The leading minus is required, so
+# dates and ordinary id ranges do not match.
+WORMTAG2_RE='(var|let|const)[[:space:]]+[A-Za-z_$][A-Za-z0-9_$]*[[:space:]]*=[[:space:]]*["'"'"']-[0-9]{4,6}-[0-9]{1,3}["'"'"']'
 WORMPADEXT_RE='\.(js|mjs|cjs|ts|mts|cts|jsx|tsx)$'
 WORMCFGFILE_RE='\.config\.[cm]?[jt]sx?$|(^|/)(vite|vitest|webpack|rollup|jest|babel|next|svelte|astro|tsup|esbuild|postcss|tailwind)\.[cm]?[jt]s$'
 PLACEHOLDER_RE='(x{4,}|X{4,}|your[-_]|example|placeholder|dummy|changeme|change-me|redacted|<[a-z_ -]+>|\$\{|\{\{|=\$|"\$|'"'"'\$|\.\.\.)'
@@ -294,21 +315,25 @@ LOCALHOST_RE='https?://(localhost|127\.0\.0\.1):[0-9]+'
   git log -500 --format='%ae%n%ce' 2>/dev/null || true
 } | sort -u | grep -E "$EMAIL_RE" >"$TMP/known-emails" || true
 
+ALLOW_ARGS=()
+for p in ${ALLOW_PATTERNS[@]+"${ALLOW_PATTERNS[@]}"}; do ALLOW_ARGS+=(-e "$p"); done
 apply_allow() { # stdin → stdout minus --allow patterns
+  # Nearly every call has no input, so stop before starting any filter; the patterns
+  # then share one grep instead of one process each.
   local out; out="$(cat)"
-  for p in ${ALLOW_PATTERNS[@]+"${ALLOW_PATTERNS[@]}"}; do
-    out="$(grep -vE -- "$p" <<<"$out" || true)"
-  done
-  [[ -n "$out" ]] && echo "$out" || true
+  [[ -n "$out" ]] || return 0
+  if [[ ${#ALLOW_ARGS[@]} -gt 0 ]]; then
+    grep -vE "${ALLOW_ARGS[@]}" <<<"$out" || true
+  else
+    printf '%s\n' "$out"
+  fi
 }
 
 record() { # $1=class $2=file $3=hits(line-numbered) [$4=suffix after truncation]
   [[ -z "$3" ]] && return 0
-  if [[ -n "${4:-}" ]]; then
-    echo "$3" | cut -c1-200 | sed "s|^|$2:|; s|\$| ${4}|" >>"$TMP/$1"
-  else
-    echo "$3" | cut -c1-200 | sed "s|^|$2:|" >>"$TMP/$1"
-  fi
+  # Path and suffix travel as data: in a sed program a `|` in a path broke the scan.
+  printf '%s\n' "$3" | cut -c1-200 |
+    REC_FILE="$2" REC_NOTE="${4:+ $4}" awk '{ print ENVIRON["REC_FILE"] ":" $0 ENVIRON["REC_NOTE"] }' >>"$TMP/$1"
 }
 
 scan_file() {
@@ -329,8 +354,10 @@ scan_file() {
   # DROPPER (CRITICAL): obfuscated code-execution shapes
   record DROPPER "$f" "$(grep -nE "$FETCHEVAL_RE" "$c" | apply_allow || true)"
   record DROPPER "$f" "$(grep -nE "$ENVDECODE_RE" "$c" | apply_allow || true)" "← decode of an env/argv value feeding an exec sink (same-file dataflow tell)"
-  if grep -qE "$EVALANCHOR_RE" "$c" && grep -qE "$B64DECODE_RE|$NETEXEC_RE" "$c"; then
-    record DROPPER "$f" "$(grep -nE "$EVALANCHOR_RE" "$c" | apply_allow || true)" "← exec sink + encoder/fetch in the same file"
+  local sinks
+  sinks="$(sed -E "$LOCALIMPORT_SED" "$c" | grep -nE "$EVALANCHOR_RE" || true)"
+  if [[ -n "$sinks" ]] && grep -qE "$B64DECODE_RE|$NETEXEC_RE" "$c"; then
+    record DROPPER "$f" "$(apply_allow <<<"$sinks" || true)" "← exec sink + encoder/fetch in the same file"
   fi
   local base; base="$(basename "$f")"
   if [[ "$base" == ".env" || ( "$base" == .env.* && "$base" != ".env.example" ) ]]; then
@@ -341,6 +368,7 @@ scan_file() {
   record WORM "$f" "$(grep -nE "$WORMTAG_RE" "$c" | apply_allow || true)" "← global[] campaign-tag assignment (obfuscator payload marker)"
   if [[ "$f" =~ $WORMPADEXT_RE ]]; then
     record WORM "$f" "$(grep -nE "$WORMPAD_RE" "$c" | apply_allow || true)" "← 200+ space/tab run before code on one line (payload padding)"
+    record WORM "$f" "$(grep -nE "$WORMTAG2_RE" "$c" | apply_allow || true)" "← minus-prefixed campaign tag assignment"
   fi
   if [[ "$f" =~ $WORMCFGFILE_RE ]]; then
     # Later waves drop the padding and simply append the payload, leaving one huge
@@ -382,7 +410,7 @@ scan_file() {
     while IFS= read -r hit; do
       local addr="${hit#*:}"
       grep -qiFx -- "$addr" "$TMP/known-emails" && continue
-      echo "$hit" | apply_allow | sed "s|^|$f:|" >>"$TMP/PERSONAL" || true
+      record PERSONAL "$f" "$(apply_allow <<<"$hit" || true)"
     done <<<"$emails"
   fi
   record PERSONAL "$f" "$(grep -nE "$PHONE_RE" "$c" | grep -viE 'phone-?number|E\.164|\+[0-9]{1,3}[ -]?555' | apply_allow || true)"
@@ -410,6 +438,112 @@ while IFS= read -r f; do
   scan_file "$f"
   SCANNED=$((SCANNED + 1))
 done <"$TMP/files"
+
+# ─── Files that package.json refers to (WORM) ───────────────────────────────
+# `"dev": "node init && next dev"` runs a file that is neither a config file nor an
+# install hook, and may have no extension. Every word in package.json that resolves
+# to a tracked file is checked for obfuscator scaffolding. There is no list of
+# runners (node, nodemon, tsx, NODE_OPTIONS=--require …) to keep current: a wrong
+# guess costs one extra read, and only obfuscated content is reported. In staged/ref
+# scope a target is checked when either it or the package.json naming it changed, so
+# splitting the two across commits does not hide the pair. dist/ and build/ are
+# included on purpose (only node_modules is not): the file runs either way.
+script_targets() { # $1=package.json path; content on stdin → tracked files it names
+  PJ="$1" awk -v list="$TMP/tracked" '
+    function norm(p,   n, a, i, k, out, o) {
+      n = split(p, a, "/"); k = 0
+      for (i = 1; i <= n; i++) {
+        if (a[i] == "" || a[i] == ".") continue
+        if (a[i] == "..") { if (k > 0) k--; continue }
+        out[++k] = a[i]
+      }
+      o = ""
+      for (i = 1; i <= k; i++) o = o (i > 1 ? "/" : "") out[i]
+      return o
+    }
+    function try(t) { lookup(t, cwd); if (cwd != "") lookup(t, "") }
+    function lookup(t, sub_dir,   b, i, p) {
+      while (sub(/^[-A-Za-z0-9_]+=/, "", t)) {}
+      if (t ~ /^-r./) t = substr(t, 3)
+      if (t == "" || t ~ /^-/) return
+      b = norm(dir "/" sub_dir "/" t)
+      for (i = 1; i <= ne; i++) {
+        p = b ext[i]; sub(/^\//, "", p)
+        if (p in have) print p
+        else if (tolower(p) in lower) print lower[tolower(p)]
+      }
+    }
+    function hex(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+    BEGIN {
+      while ((getline f < list) > 0) { have[f] = 1; lower[tolower(f)] = f }
+      dir = ENVIRON["PJ"]; if (!sub(/\/[^\/]*$/, "", dir)) dir = ""
+      ne = split("|.js|.cjs|.mjs|.jsx|.ts|.cts|.mts|.tsx|/index.js|/index.cjs|/index.mjs|/index.ts", ext, "|")
+    }
+    {
+      gsub(/\\"/, " "); gsub(/\\\//, "/")
+      while (match($0, /\\u00[2-7][0-9a-fA-F]/)) {
+        ch = sprintf("%c", hex(substr($0, RSTART + 4, 1)) * 16 + hex(substr($0, RSTART + 5, 1)))
+        if (ch == "\"" || ch == "\\") ch = " "
+        $0 = substr($0, 1, RSTART - 1) ch substr($0, RSTART + 6)
+      }
+      gsub(/\\[nrt]/, " "); gsub(/[\047`()]/, " ")
+      ns = split($0, str, "\"")
+      for (s = 1; s <= ns; s++) {
+        cwd = ""
+        nc = split(str[s], cmd, /[&|;<>]+/)
+        for (c = 1; c <= nc; c++) {
+          sub(/^[[:space:]]+/, "", cmd[c])
+          nt = split(cmd[c], tok, /[[:space:]]+/)
+          if (tok[1] == "cd" && nt > 1) { cwd = (tok[2] ~ /^\//) ? tok[2] : cwd "/" tok[2]; continue }
+          for (t = 1; t <= nt; t++) try(tok[t])
+        }
+      }
+    }'
+}
+
+scan_script_target() { # $1=file named by a package.json $2=that package.json
+  local f="$1" c="$TMP/content" why="in a file that $2 refers to" n
+  # NUL bytes are dropped, not treated as "binary": node runs such a file.
+  content_of "$f" | tr -d '\000' >"$c"
+  [[ -s "$c" ]] || return 0
+  record WORM "$f" "$(grep -anE "$WORMOBFFN_RE" "$c" | head -1 | apply_allow || true)" "← javascript-obfuscator dispatcher function $why"
+  n="$(grep -aoE "$WORMOBFID_RE" "$c" 2>/dev/null | sort -u | wc -l | tr -d ' ' || true)"
+  if [[ "${n:-0}" -ge 5 ]]; then
+    record WORM "$f" "$(grep -anE "$WORMOBFID_RE" "$c" | head -1 | apply_allow || true)" "← ${n} distinct _0x-obfuscated identifiers $why"
+  fi
+  n="$(grep -aoE "$WORMHEXCALL_RE" "$c" 2>/dev/null | wc -l | tr -d ' ' || true)"
+  if [[ "${n:-0}" -ge 5 ]]; then
+    record WORM "$f" "$(grep -anE "$WORMHEXCALL_RE" "$c" | head -1 | apply_allow || true)" "← ${n} parseInt/parseFloat(0x…) calls (obfuscator arithmetic) $why"
+  fi
+  record WORM "$f" "$(grep -anE "$WORMLOOP_RE" "$c" | head -1 | apply_allow || true)" "← while(!![]) obfuscator loop $why"
+  record WORM "$f" "$(grep -anE "$WORMROTATE_RE" "$c" | head -1 | apply_allow || true)" "← obfuscator string-array rotation $why"
+  record WORM "$f" "$(grep -anE "$WORMUCREQ_RE" "$c" | head -1 | apply_allow || true)" "← unicode-escaped module name inside require() $why"
+  # scan_file ties these two to a JS extension; an extensionless target has none.
+  if [[ ! "$f" =~ $WORMPADEXT_RE && ! "${f##*/}" =~ \. ]]; then
+    record WORM "$f" "$(grep -anE "$WORMPAD_RE" "$c" | head -1 | apply_allow || true)" "← 200+ space/tab run before code on one line $why"
+    record WORM "$f" "$(grep -anE "$WORMTAG2_RE" "$c" | head -1 | apply_allow || true)" "← minus-prefixed campaign tag assignment $why"
+  fi
+}
+
+git -c core.quotepath=off ls-files >"$TMP/tracked"
+grep -E '(^|/)package\.json$' "$TMP/tracked" | grep -vE '(^|/)node_modules/' >"$TMP/manifests" || true
+: >"$TMP/targets-seen"
+while IFS= read -r pj; do
+  [[ -z "$pj" ]] && continue
+  # Written to a file, not piped into the loop: a parser failure must stop the scan
+  # with an error, never pass as "no targets".
+  content_of "$pj" >"$TMP/manifest"
+  script_targets "$pj" <"$TMP/manifest" >"$TMP/targets"
+  sort -u "$TMP/targets" -o "$TMP/targets"
+  while IFS= read -r target; do
+    [[ -z "$target" || "$target" =~ (^|/)node_modules/ || "$target" =~ $SELF_SKIP ]] && continue
+    [[ "${target##*/}" == package.json ]] && continue
+    grep -qxF -- "$target" "$TMP/files" || grep -qxF -- "$pj" "$TMP/files" || continue
+    grep -qxF -- "$target" "$TMP/targets-seen" && continue
+    printf '%s\n' "$target" >>"$TMP/targets-seen"
+    scan_script_target "$target" "$pj"
+  done <"$TMP/targets"
+done <"$TMP/manifests"
 
 # Optional accelerator — never required, never replaces the deterministic layer.
 if [[ "$USE_GITLEAKS" -eq 1 ]]; then

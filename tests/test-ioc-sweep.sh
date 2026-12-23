@@ -240,6 +240,15 @@ s1="$(ls "$P/st/agent-config.snap/"*.txt | head -1)"; printf 'old.format = R3MAR
 printf '{"model":"opus"}' > "$P/.claude/settings.json"; printf 'x = 2\n' > "$P/.codex/config.toml"; printf 'a: 2\n' > "$P/.hermes/config.yaml"
 bash "$SWEEP" --home "$P" --dev "$D" --state "$P/st" --history "$H/.zsh_history" --ext-dir "$EXT" --tmp-dir "$TMPD" --no-notify > "$r3" 2>&1
 expect_not_in "$r3" "R3MARKOLD"
+# a YAML list rewritten from indented items to items at the parent's indent (Hermes
+# does this when it saves its config) is formatting only, not removed hooks
+printf 'hooks:\n  pre_tool_call:\n    - command: /opt/h.sh\n      timeout: 5\n' > "$P/.hermes/config.yaml"
+bash "$SWEEP" --home "$P" --dev "$D" --state "$P/st" --history "$H/.zsh_history" --ext-dir "$EXT" --tmp-dir "$TMPD" --no-notify --accept-config >/dev/null 2>&1
+printf 'hooks:\n  pre_tool_call:\n  - command: /opt/h.sh\n    timeout: 5\n' > "$P/.hermes/config.yaml"
+bash "$SWEEP" --home "$P" --dev "$D" --state "$P/st" --history "$H/.zsh_history" --ext-dir "$EXT" --tmp-dir "$TMPD" --no-notify > "$r3" 2>&1
+cat "$P/st/ioc-sweep-notes.txt" >> "$r3" 2>/dev/null
+expect_in "$r3" "config.yaml: the change is in formatting, comments or key order only"
+expect_not_in "$r3" "- hooks.pre_tool_call"
 out="$T/accept.out"
 bash "$SWEEP" --home "$H" --dev "$D" --state "$S" --history "$H/.zsh_history" --ext-dir "$EXT" --tmp-dir "$TMPD" --no-notify --accept-config > "$out" 2>&1
 rc=$?

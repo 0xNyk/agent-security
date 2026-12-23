@@ -3,7 +3,35 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.6.0 — 2026-12-23
+
+- **scan-repo: files that package.json refers to.** A December 2026 PolinRider wave
+  changes `"dev": "next dev"` to `"node init && next dev"` and puts the payload in `init`,
+  which is neither a config file nor an install hook, so `vet-incoming` answered ADOPT.
+  `scan-repo` now resolves every word in a `package.json` that names a tracked file, with
+  or without an extension, and reports obfuscator scaffolding in it as `WORM`. The checks
+  do not rely on `_0x` names, which that wave drops. The new campaign-tag shape and the
+  reported `~/.node_modules/.npm-ws.js` path are covered too.
+- **A scan that stops early is no longer a clean scan.** One byte that is not valid UTF-8,
+  or a `|` in a path, stopped `scan-repo` before its summary, and `vet-incoming` read the
+  missing count as zero and answered ADOPT. A file listed in the target's own
+  `.gitignore` was not scanned at all. The scanner now works on bytes, paths are
+  never part of a `sed` program, and `vet-incoming` scans ignored files and rejects when
+  the engine has no summary.
+- **scan-repo: faster with `--allow`.** All patterns share one `grep`, and checks without a
+  match start none. Before, every check on every file started one process per pattern.
+- **ioc: YAML list items at their parent's indent.** YAML allows `- key:` items at the
+  same indent as the key that owns the list, and some agents save their config that way.
+  The config-diff parser closed the parent at that indent, so a config rewritten from
+  indented items to flush items read as every hook and fallback in the list being
+  removed. List items now stay under their parent, and the two styles give the same
+  snapshot.
+- **scan-repo: literal local imports are not exec sinks.** `await import("./x.js")`,
+  `import("node:fs")`, a package name such as `import("pg")` in code or a JSDoc type,
+  and Python's `from mod import (` list counted as dynamic-execution
+  sinks, so any module that also called `fetch` was reported as a dropper. So did
+  Playwright's `page.$$eval(`. Those shapes are not sinks any more; a computed or remote
+  `import()` still counts.
 
 ## 0.5.0 — 2026-12-19
 

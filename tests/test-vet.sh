@@ -172,6 +172,24 @@ cat >"$WAL2/tool.ts" <<'EOF'
 export async function propose(tx: unknown) { return signTransaction(tx); }
 EOF
 run_expect "Raw signTransaction tool -> REVIEW" "$WAL2" 0 "VERDICT: REVIEW"
+
+# WORM: "dev" runs a separate init file carrying an obfuscated payload -> REJECT.
+G="$TMP/runinit"; mkdir -p "$G"
+printf '{ "scripts": { "dev": "node init && next dev" } }\n' >"$G/package.json"
+printf 'module.exports = {};\n%swhile(!![]){break;}\n' "$(printf 'var a%s=parseInt(0x13e9);' 1 2 3 4 5 6)" >"$G/init"
+run_expect "payload in a dev-script file -> REJECT" "$G" 1 "VERDICT: REJECT"
+
+# The target's own .gitignore must not hide the payload.
+printf 'init\n' >"$G/.gitignore"
+run_expect "payload listed in .gitignore -> REJECT" "$G" 1 "VERDICT: REJECT"
+
+# An engine run that stops before its summary is a failure, never a clean result.
+H="$TMP/stub"; mkdir -p "$H"; cp "$ROOT"/scripts/*.sh "$H/"
+printf '#!/usr/bin/env bash\necho "partial output"\nexit 1\n' >"$H/scan-repo.sh"
+OUTS="$(bash "$H/vet-incoming.sh" "$C" 2>&1 || true)"
+grep -qF "VERDICT: REJECT" <<<"$OUTS" && echo "  ok  aborted engine -> REJECT" || { echo "  XX  aborted engine not rejected"; FAILURES=$((FAILURES+1)); }
+! grep -qF "engine: clean" <<<"$OUTS" && echo "  ok  aborted engine is not called clean" || { echo "  XX  aborted engine called clean"; FAILURES=$((FAILURES+1)); }
+
 echo "---"
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "OK — all vet-incoming fixtures passed"

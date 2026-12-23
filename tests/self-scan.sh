@@ -73,4 +73,6 @@ exec bash "$ROOT/scripts/scan-repo.sh" --all --markers /dev/null \
   --allow 'APP_CONFIG_B64' \
   --allow 'devtools REPL helper' \
   --allow 'var a=atob\(process' \
-  --allow 'including a script fed on stdin, `node -`'
+  --allow 'including a script fed on stdin, `node -`' \
+  --allow "list counted as dynamic-execution" \
+  --allow '`import\(\)` still counts'

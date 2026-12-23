@@ -30,7 +30,7 @@ description: >-
   CLEAN means no known pattern matched; it does not mean safe. Defensive use only —
   not an attacker toolkit.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # agent-security

@@ -651,7 +651,11 @@ else:   # TOML / YAML, line based: section headers and indentation give the path
             if line.lstrip().startswith("- ") or line.lstrip() == "-":
                 out.append(".".join(k for _, k in stack) + "[-] = " + fp(line.lstrip()[2:]))
             continue
-        while stack and stack[-1][0] >= ind and stack[-1][0] != -1: stack.pop()
+        if m[1]:   # "- key:" may sit at its parent's indent; the item's keys live past the dash
+            while stack and stack[-1][0] > ind and stack[-1][0] != -1: stack.pop()
+            ind += len(m[1])
+        else:
+            while stack and stack[-1][0] >= ind and stack[-1][0] != -1: stack.pop()
         key = k_(m[2].strip("\"'")); parts = [k for _, k in stack] + [k_(c.strip("\"'")) for c in m[2].strip("\"'").split(".")]
         v = m[3]
         if sep == "=" and v.strip().startswith("[") and "]" not in v:
