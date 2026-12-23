@@ -296,3 +296,8 @@ PYVER	pystr-codec	0.1.2
 PYVER	skills-analyzer	0.1.0
 PYVER	skills-analyzer	0.1.1
 PYVER	skills-analyzer	0.1.2
+
+# PolinRider: loader file reported by a victim in a public X thread, 2026-12-23.
+# Single source; the thread spells the name ".npm-ws.jso", so both spellings are listed.
+PATH	.node_modules/.npm-ws.js	PolinRider loader file (X thread, 2026-12-23; single source)
+PATH	.node_modules/.npm-ws.jso	PolinRider loader file, name as spelled in the thread (2026-12-23; single source)
