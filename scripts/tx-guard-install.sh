@@ -5,7 +5,8 @@
 # Usage:
 #   scripts/tx-guard-install.sh [--bin-dir DIR] [--setup-path] [--with-claude-hook]
 #                               [--tools solana,spl-token,anchor,cast,forge]
-#                               [--dry-run] [--uninstall]
+#                               [--hook-dir DIR] [--dry-run] [--uninstall]
+#   --hook-dir moves the Claude Code hook for both install and --uninstall.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +28,9 @@ Usage: scripts/tx-guard-install.sh [options]
   --bin-dir DIR         Directory for PATH shims (default: ~/.local/bin)
   --tools LIST          Comma-separated tools to shim (default: solana,spl-token,anchor,cast,forge)
   --setup-path          Append PATH block to ~/.bashrc and ~/.zshrc if missing
-  --with-claude-hook    Install PreToolUse hook into ~/.claude/hooks/tx-guard-pretool.sh
+  --with-claude-hook    Install PreToolUse hook into <hook-dir>/tx-guard-pretool.sh
+  --hook-dir DIR        Directory for the Claude Code hook, used by --with-claude-hook
+                        and --uninstall (default: ~/.claude/hooks)
   --dry-run             Show actions without modifying files
   --uninstall           Remove installed shims and hook
   -h, --help            Show this help
@@ -40,6 +43,9 @@ while [[ $# -gt 0 ]]; do
     --tools) TOOLS_CSV="$2"; shift 2 ;;
     --setup-path) SETUP_PATH=1; shift ;;
     --with-claude-hook) WITH_HOOK=1; shift ;;
+    --hook-dir)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "tx-guard-install: --hook-dir needs a directory" >&2; exit 2; }
+      HOOK_DIR="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -48,6 +54,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 IFS=',' read -r -a TOOLS <<< "$TOOLS_CSV"
+
+# Resolve the hook path after option parsing so --hook-dir applies to install and uninstall.
+while [[ "$HOOK_DIR" != "/" && "$HOOK_DIR" == */ ]]; do HOOK_DIR="${HOOK_DIR%/}"; done
+HOOK_DST="$HOOK_DIR/tx-guard-pretool.sh"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "Uninstalling tx-guard shims from $BIN_DIR"
