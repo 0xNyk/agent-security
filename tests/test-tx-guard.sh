@@ -142,17 +142,45 @@ run_hook "hook approves Tier-2 with one token" 0 "solana:stake-authorize" 'solan
 run_shim "shim accepts hook handoff for same op" 0 "solana:stake-authorize" solana stake-authorize S --new-stake-authority X
 run_shim "handoff is single-use" 1 "solana:stake-authorize" solana stake-authorize S --new-stake-authority X
 
-# Concurrent shim calls cannot both spend one token.
+# Concurrent shim calls cannot both spend one token (5 rounds x 8 workers).
+shim_race_bad=0
+for round in 1 2 3 4 5; do
+  rm -f "$TMP"/race.win.* "$TMP"/race.out.*
+  printf '%s\n' 'solana:stake-authorize' >"$STATE_DIR/CONFIRM-SIGN"
+  for n in 1 2 3 4 5 6 7 8; do
+    (PATH="$TEST_PATH" TX_SIGN_OK=solana:stake-authorize TX_GUARD_STATE="$STATE_DIR" solana stake-authorize S >"$TMP/race.out.$n" 2>&1 && : >"$TMP/race.win.$n") &
+  done
+  wait
+  wins=0
+  for f in "$TMP"/race.win.*; do
+    [[ -e "$f" ]] && wins=$((wins + 1))
+  done
+  if [[ "$wins" != "1" ]]; then
+    fail "concurrent Tier-2 shim calls (round $round): $wins winners for one token"
+    shim_race_bad=1
+    break
+  fi
+done
+if [[ "$shim_race_bad" -eq 0 ]]; then
+  ok "concurrent Tier-2 shim calls spend one token once (5x8)"
+fi
+
+# Concurrent PreToolUse hook calls cannot both spend one token.
+hook_payload="$(python3 -c 'import json; print(json.dumps({"tool_name":"Bash","tool_input":{"command":"solana stake-authorize S --new-stake-authority X"}}))')"
+rm -f "$TMP"/hook.win.* "$TMP"/hook.out.*
 printf '%s\n' 'solana:stake-authorize' >"$STATE_DIR/CONFIRM-SIGN"
-for n in 1 2 3 4; do
-  (PATH="$TEST_PATH" TX_SIGN_OK=solana:stake-authorize TX_GUARD_STATE="$STATE_DIR" solana stake-authorize S >"$TMP/race.$n" 2>&1 && echo "$n" >>"$TMP/race.wins") &
+for n in 1 2 3 4 5 6; do
+  (printf '%s' "$hook_payload" | TX_SIGN_OK=solana:stake-authorize TX_GUARD_STATE="$STATE_DIR" bash "$HOOK" >"$TMP/hook.out.$n" 2>&1 && : >"$TMP/hook.win.$n") &
 done
 wait
-wins="$(wc -l <"$TMP/race.wins" 2>/dev/null | tr -d ' ' || echo 0)"
-if [[ "$wins" == "1" ]]; then
-  ok "concurrent Tier-2 calls spend one token once"
+hook_wins=0
+for f in "$TMP"/hook.win.*; do
+  [[ -e "$f" ]] && hook_wins=$((hook_wins + 1))
+done
+if [[ "$hook_wins" == "1" ]]; then
+  ok "concurrent Tier-2 hook calls spend one token once (6 workers)"
 else
-  fail "concurrent Tier-2 calls: $wins winners for one token"
+  fail "concurrent Tier-2 hook calls: $hook_wins winners for one token"
 fi
 
 # Installer refuses to clobber an existing binary and uninstall keeps foreign files.

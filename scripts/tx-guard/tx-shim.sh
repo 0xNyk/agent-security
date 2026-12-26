@@ -234,22 +234,14 @@ fi
 
 # Tier 2: requires BOTH exact TX_SIGN_OK AND a single-use line in CONFIRM-SIGN
 # (or the short-lived HANDOFF line the PreToolUse hook leaves after consuming
-# that line for this same execution). Check-and-consume runs under a lock and
-# the command is blocked unless the rewrite succeeded.
-consume_token() {
-  local lockdir="$confirm_file.lockdir" tries=0 now tmp_cf rc
+# that line for this same execution). Check-and-consume runs under a kernel
+# flock(2) lock shared with pretool-hook.sh, and the command is blocked unless
+# the rewrite succeeded.
+_consume_token_unlocked() {
+  local now tmp_cf rc
   [[ -f "$confirm_file" ]] || return 1
-  until mkdir "$lockdir" 2>/dev/null; do
-    tries=$((tries + 1))
-    if [[ "$tries" -gt 200 ]]; then
-      # Never break another holder's lock: fail closed and tell the operator.
-      echo "tx-guard: confirmation lock busy ($lockdir); remove it if no tx-guard run is active." >&2
-      return 1
-    fi
-    sleep 0.05
-  done
   now="$(date +%s)"
-  tmp_cf="$confirm_file.tmp.$$"
+  tmp_cf="$confirm_file.tmp.$"
   awk -v target="$op" -v now="$now" -F '\t' '
     $1 == "HANDOFF" && NF == 3 && ($3 + 0) < now { next }
     !removed && $0 == target { removed = 1; next }
@@ -259,12 +251,125 @@ consume_token() {
   ' "$confirm_file" > "$tmp_cf" 2>/dev/null
   rc=$?
   if [[ "$rc" -eq 0 ]] && mv -f "$tmp_cf" "$confirm_file" 2>/dev/null; then
-    rmdir "$lockdir" 2>/dev/null || true
     return 0
   fi
   rm -f "$tmp_cf" 2>/dev/null || true
-  rmdir "$lockdir" 2>/dev/null || true
   return 1
+}
+
+consume_token() {
+  local lockfile="$confirm_file.lock"
+  [[ -f "$confirm_file" ]] || return 1
+
+  # Prefer util-linux flock(1): shares the exact kernel flock(2) lock with
+  # pretool-hook.sh, is auto-released on crash/SIGKILL, and avoids mkdir-as-mutex
+  # races (e.g. uutils/coreutils#13970 on Ubuntu 26.04).
+  if command -v flock >/dev/null 2>&1; then
+    (
+      if ! flock -w 10 9; then
+        echo "tx-guard: confirmation lock busy ($lockfile)." >&2
+        exit 1
+      fi
+      _consume_token_unlocked
+    ) 9>>"$lockfile"
+    return $?
+  fi
+
+  # Portable fallback (e.g. macOS without flock(1)): Python fcntl.flock on the
+  # same lockfile so shim and PreToolUse hook still share one kernel mutex.
+  if command -v python3 >/dev/null 2>&1; then
+    CONFIRM_FILE_ENV="$confirm_file" TARGET_OP_ENV="$op" python3 - <<'PY'
+import fcntl
+import os
+import sys
+import time
+
+confirm_file = os.environ["CONFIRM_FILE_ENV"]
+target = os.environ["TARGET_OP_ENV"]
+lockfile = confirm_file + ".lock"
+
+try:
+    lf = open(lockfile, "a+", encoding="utf-8")
+except OSError:
+    sys.exit(1)
+
+try:
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                sys.stderr.write(f"tx-guard: confirmation lock busy ({lockfile}).\n")
+                sys.exit(1)
+            time.sleep(0.02)
+    if not os.path.isfile(confirm_file):
+        sys.exit(1)
+    now = int(time.time())
+    with open(confirm_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    kept, removed = [], False
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] == "HANDOFF":
+            try:
+                if int(parts[2]) < now:
+                    continue
+            except ValueError:
+                continue
+        if not removed and line == target:
+            removed = True
+            continue
+        if not removed and len(parts) == 3 and parts[0] == "HANDOFF" and parts[1] == target:
+            removed = True
+            continue
+        kept.append(line)
+    if not removed:
+        sys.exit(1)
+    tmp = f"{confirm_file}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(x + "\n" for x in kept))
+        os.replace(tmp, confirm_file)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+finally:
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lf.close()
+    except OSError:
+        pass
+PY
+    return $?
+  fi
+
+  # Last-resort pure-bash fallback using kernel O_CREAT|O_EXCL via set -C
+  # (never calls external mkdir).
+  local excl_lock="$confirm_file.excl" tries=0 rc=1
+  until ( set -C; printf '%s\n' "$" > "$excl_lock" ) 2>/dev/null; do
+    tries=$((tries + 1))
+    if [[ "$tries" -gt 200 ]]; then
+      echo "tx-guard: confirmation lock busy ($excl_lock); remove it if no tx-guard run is active." >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  if _consume_token_unlocked; then
+    rc=0
+  fi
+  rm -f "$excl_lock" 2>/dev/null || true
+  return "$rc"
 }
 
 if [[ "$env_ok" == "$op" ]] && consume_token; then
