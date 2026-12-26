@@ -9,6 +9,16 @@ INSTALLER="$ROOT/scripts/tx-guard-install.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/tx-guard-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+# Isolate HOME for the whole run. The installer resolves its default hook dir
+# (~/.claude/hooks), PATH block targets (~/.bashrc, ~/.zshrc) and default bin dir
+# (~/.local/bin) from HOME, and --uninstall removes the hook. Pointing HOME at a
+# throwaway directory means this suite can never delete or modify a developer's
+# real ~/.claude/hooks/tx-guard-pretool.sh or shell rc files.
+REAL_HOME="$HOME"
+FAKE_HOME="$TMP/home"
+mkdir -p "$FAKE_HOME/.claude/hooks" "$FAKE_HOME/.local/bin" "$FAKE_HOME/.local/state"
+export HOME="$FAKE_HOME"
+
 FAILURES=0
 ok() { echo "  ok  $1"; }
 fail() { echo "  XX  $1"; FAILURES=$((FAILURES + 1)); }
@@ -194,7 +204,7 @@ elif [[ -f "$CLOBBER/solana" && ! -L "$CLOBBER/solana" ]]; then
 else
   fail "installer damaged an existing binary"
 fi
-bash "$INSTALLER" --bin-dir "$CLOBBER" --uninstall >/dev/null 2>&1 || true
+bash "$INSTALLER" --bin-dir "$CLOBBER" --hook-dir "$HOME/.claude/hooks" --uninstall >/dev/null 2>&1 || true
 if [[ -f "$CLOBBER/solana" ]]; then
   ok "uninstall leaves foreign files alone"
 else
@@ -202,11 +212,92 @@ else
 fi
 
 # Uninstall cleans up
-bash "$INSTALLER" --bin-dir "$SHIM_BIN" --uninstall >/dev/null
+bash "$INSTALLER" --bin-dir "$SHIM_BIN" --hook-dir "$HOME/.claude/hooks" --uninstall >/dev/null
 if [[ ! -e "$SHIM_BIN/solana" && ! -e "$SHIM_BIN/.tx-guard-shim.sh" ]]; then
   ok "installer --uninstall removes shims cleanly"
 else
   fail "installer --uninstall left files behind"
+fi
+
+# Regression: --hook-dir steers both hook install and uninstall, and the default
+# hook under $HOME/.claude/hooks is left alone.
+DEFAULT_HOOK="$HOME/.claude/hooks/tx-guard-pretool.sh"
+printf 'sentinel\n' >"$DEFAULT_HOOK"
+CUSTOM_HOOKS="$TMP/custom-hooks"
+HOOK_BIN="$TMP/hook-bin"
+mkdir -p "$CUSTOM_HOOKS" "$HOOK_BIN"
+
+bash "$INSTALLER" --bin-dir "$HOOK_BIN" --with-claude-hook --hook-dir "$CUSTOM_HOOKS" >/dev/null
+if [[ -f "$CUSTOM_HOOKS/tx-guard-pretool.sh" ]] && cmp -s "$CUSTOM_HOOKS/tx-guard-pretool.sh" "$HOOK"; then
+  ok "--with-claude-hook --hook-dir installs the hook into the custom directory"
+else
+  fail "--with-claude-hook --hook-dir did not install into $CUSTOM_HOOKS"
+fi
+if [[ "$(cat "$DEFAULT_HOOK")" == "sentinel" ]]; then
+  ok "--hook-dir install leaves \$HOME/.claude/hooks/tx-guard-pretool.sh untouched"
+else
+  fail "--hook-dir install modified \$HOME/.claude/hooks/tx-guard-pretool.sh"
+fi
+
+# Trailing slash on --hook-dir resolves to the same file.
+slash_out="$(bash "$INSTALLER" --bin-dir "$HOOK_BIN" --with-claude-hook --hook-dir "$CUSTOM_HOOKS/" --dry-run)"
+if grep -qF -- "-> $CUSTOM_HOOKS/tx-guard-pretool.sh" <<<"$slash_out"; then
+  ok "--hook-dir with a trailing slash resolves to the same hook path"
+else
+  fail "--hook-dir trailing slash resolved differently :: $slash_out"
+fi
+
+uninstall_out="$(bash "$INSTALLER" --uninstall --bin-dir "$HOOK_BIN" --hook-dir "$CUSTOM_HOOKS")"
+if [[ ! -e "$CUSTOM_HOOKS/tx-guard-pretool.sh" && ! -e "$HOOK_BIN/.tx-guard-shim.sh" ]]; then
+  ok "--uninstall --hook-dir removes the custom hook"
+else
+  fail "--uninstall --hook-dir left $CUSTOM_HOOKS/tx-guard-pretool.sh behind"
+fi
+if grep -qF -- "removing $CUSTOM_HOOKS/tx-guard-pretool.sh" <<<"$uninstall_out"; then
+  ok "--uninstall reports the resolved --hook-dir path"
+else
+  fail "--uninstall did not report $CUSTOM_HOOKS/tx-guard-pretool.sh :: $uninstall_out"
+fi
+if [[ "$(cat "$DEFAULT_HOOK" 2>/dev/null)" == "sentinel" ]]; then
+  ok "--uninstall --hook-dir leaves \$HOME/.claude/hooks/tx-guard-pretool.sh untouched"
+else
+  fail "--uninstall --hook-dir removed or changed \$HOME/.claude/hooks/tx-guard-pretool.sh"
+fi
+
+# Without --hook-dir, uninstall still targets the default $HOME/.claude/hooks.
+bash "$INSTALLER" --bin-dir "$HOOK_BIN" --uninstall >/dev/null
+if [[ ! -e "$DEFAULT_HOOK" ]]; then
+  ok "--uninstall without --hook-dir removes the default \$HOME/.claude/hooks hook"
+else
+  fail "--uninstall without --hook-dir left the default hook behind"
+fi
+
+# --setup-path writes only into the isolated HOME.
+bash "$INSTALLER" --bin-dir "$HOOK_BIN" --setup-path >/dev/null
+if grep -qF "# agent-security tx-guard" "$HOME/.bashrc" && [[ "$HOME" == "$FAKE_HOME" ]]; then
+  ok "--setup-path writes the PATH block into the isolated HOME"
+else
+  fail "--setup-path did not write into the isolated HOME"
+fi
+bash "$INSTALLER" --bin-dir "$HOOK_BIN" --uninstall >/dev/null
+
+if bash "$INSTALLER" --hook-dir >/dev/null 2>&1; then
+  fail "--hook-dir without a value was accepted"
+else
+  ok "--hook-dir without a value is rejected"
+fi
+help_out="$(bash "$INSTALLER" --help)"
+if grep -qF -- "--hook-dir DIR" <<<"$help_out"; then
+  ok "--help documents --hook-dir"
+else
+  fail "--help does not document --hook-dir"
+fi
+
+# The developer's real home must be a different directory from the isolated one.
+if [[ "$REAL_HOME" != "$FAKE_HOME" ]]; then
+  ok "test HOME is isolated from the caller's HOME"
+else
+  fail "test HOME equals the caller's HOME"
 fi
 
 echo "---"
