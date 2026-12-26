@@ -43,41 +43,35 @@ if not cmd.strip():
 env_override = os.environ.get("TX_SIGN_OK_ENV", "")
 confirm_file = os.environ.get("CONFIRM_FILE_ENV", "")
 
+import fcntl
 import time
 
-LOCK_STALE_SECS = 30
+LOCK_TIMEOUT_SECS = 10.0
 HANDOFF_SECS = 120
-
-
-def _lock():
-    lockdir = confirm_file + ".lockdir"
-    for _ in range(100):
-        try:
-            os.mkdir(lockdir)
-            return lockdir
-        except FileExistsError:
-            try:
-                if time.time() - os.stat(lockdir).st_mtime > LOCK_STALE_SECS:
-                    os.rmdir(lockdir)
-                    continue
-            except OSError:
-                pass
-            time.sleep(0.05)
-        except OSError:
-            return None
-    return None
 
 
 def confirm_take(target):
     """Atomically consume one CONFIRM-SIGN line for target and leave a short-lived
     HANDOFF line so the PATH shim (same execution) accepts it once. Returns True
-    only when the line was removed and the file rewrite succeeded."""
+    only when the line was removed and the file rewrite succeeded. Uses kernel
+    flock(2) on CONFIRM-SIGN.lock, shared with tx-shim.sh."""
     if not confirm_file or not os.path.isfile(confirm_file):
         return False
-    lockdir = _lock()
-    if lockdir is None:
+    lockfile = confirm_file + ".lock"
+    try:
+        lf = open(lockfile, "a+", encoding="utf-8")
+    except OSError:
         return False
     try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECS
+        while True:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
         now = int(time.time())
         with open(confirm_file, encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -98,15 +92,26 @@ def confirm_take(target):
             return False
         kept.append(f"HANDOFF\t{target}\t{now + HANDOFF_SECS}")
         tmp = f"{confirm_file}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("".join(x + "\n" for x in kept))
-        os.replace(tmp, confirm_file)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("".join(x + "\n" for x in kept))
+            os.replace(tmp, confirm_file)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
         return True
     except Exception:
         return False
     finally:
         try:
-            os.rmdir(lockdir)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lf.close()
         except OSError:
             pass
 
