@@ -52,6 +52,7 @@ set -euo pipefail
 STRICT=0
 QUIET=0
 INPUT=""
+INPUTS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,7 +61,15 @@ while [[ $# -gt 0 ]]; do
     -h|--help) sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; INPUT="${1:-}"; break ;;
     -*) echo "Unknown argument: $1" >&2; exit 2 ;;
-    *) INPUT="$1" ;;
+    *)
+      # Extra positionals used to replace the previous one, so a malicious file
+      # followed by a clean one was never scanned and the run exited 0.
+      # Every positional that is a file is scanned. A non-file extra positional
+      # is ignored only when another positional is a readable file, which keeps
+      # the existing test helper that passes a class label before the path.
+      INPUTS+=("$1")
+      INPUT="$1"
+      ;;
   esac
   shift
 done
@@ -69,13 +78,54 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/scan-content.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 C="$TMP/content"
 
-if [[ -n "$INPUT" ]]; then
+if [[ ${#INPUTS[@]} -eq 0 ]]; then
+  cat >"$C"   # stdin
+elif [[ ${#INPUTS[@]} -eq 1 ]]; then
   [[ -f "$INPUT" ]] || { echo "not a readable file: $INPUT" >&2; exit 2; }
   cat -- "$INPUT" >"$C"
 else
-  cat >"$C"   # stdin
+  : >"$C"
+  found=0
+  for f in "${INPUTS[@]}"; do
+    if [[ -f "$f" ]]; then
+      cat -- "$f" >>"$C"
+      printf '\n' >>"$C"
+      found=1
+    fi
+  done
+  if [[ "$found" -eq 0 ]]; then
+    echo "not a readable file: $INPUT" >&2
+    exit 2
+  fi
 fi
 [[ -s "$C" ]] || { [[ "$QUIET" -eq 0 ]] && echo "scan-content: empty input — nothing to scan (this is not a safety verdict)"; exit 0; }
+
+# grep treats input containing a NUL byte as binary and prints "binary file matches"
+# instead of the matching line, so every pattern missed and the result was CLEAN.
+# Drop NULs from text, and decode UTF-16 (BOM, or NULs beside ASCII) first.
+if LC_ALL=C grep -q $'\0' "$C"; then
+  python3 - "$C" <<'PY' 2>/dev/null || true
+import sys
+p = sys.argv[1]
+data = open(p, "rb").read()
+if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+    data = data.decode("utf-16", errors="replace").encode("utf-8", errors="replace")
+elif data.count(b"\x00") * 4 >= len(data):
+    even = data[0::2].count(0)
+    odd = data[1::2].count(0)
+    enc = "utf-16-be" if even > odd else "utf-16-le"
+    try:
+        data = data.decode(enc).encode("utf-8", errors="replace")
+    except UnicodeDecodeError:
+        data = data.replace(b"\x00", b"")
+else:
+    data = data.replace(b"\x00", b"")
+open(p, "wb").write(data.replace(b"\x00", b""))
+PY
+  if LC_ALL=C grep -q $'\0' "$C"; then
+    tr -d '\000' <"$C" >"$C.nonul" && mv -f "$C.nonul" "$C"
+  fi
+fi
 
 : >"$TMP/EXFIL"; : >"$TMP/INJECT"; : >"$TMP/CREDS"; : >"$TMP/COVERT"
 : >"$TMP/HIDDEN_UNICODE"; : >"$TMP/MCP_POISON"; : >"$TMP/HIDDEN_COMMENT"

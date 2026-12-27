@@ -433,6 +433,36 @@ R="$TMP/runsub"; new_repo "$R"; mkdir -p "$R/app"; runs_init 'node init' "$R/app
 printf '%s\n' "$OBF_LINE" >"$R/app/init.js"; git -C "$R" add -A
 run_expect "staged scan from a subdirectory" "$R/app" 1
 
+# Regression: git C-quotes paths containing newline, tab, quote, or backslash.
+# Those files used to be counted as scanned but read as empty, so a secret inside
+# was reported CLEAN.
+for kind in newline tab quote backslash; do
+  R="$TMP/quoted-$kind"; rm -rf "$R"; new_repo "$R"
+  case "$kind" in
+    newline) name=$'we\nird.txt' ;;
+    tab) name=$'tab\there.txt' ;;
+    quote) name='quo"te.txt' ;;
+    backslash) name='back\\slash.txt' ;;
+  esac
+  printf 'const k = "%s";\n' "$SECRET_VALUE" >"$R/$name"
+  printf 'ok\n' >"$R/readme.md"
+  git -C "$R" add -A
+  run_expect "secret in $kind filename is found (--all)" "$R" 1 --all
+  run_expect "secret in $kind filename is found (staged)" "$R" 1
+done
+
+# Regression: a NUL byte made grep call a source file binary and skip it.
+R="$TMP/nul-secret"; new_repo "$R"
+printf 'const a = 1;\0\nconst k = "%s";\n' "$SECRET_VALUE" >"$R/withnul.js"
+git -C "$R" add -A
+run_expect "secret after a NUL byte is found" "$R" 1 --all
+
+# A real PNG stays skipped (no new findings from image bytes).
+R="$TMP/png-skip"; new_repo "$R"
+cp "$ROOT/assets/brand/readme-banner-bg.png" "$R/banner.png"
+git -C "$R" add -A
+run_expect "PNG asset is still skipped" "$R" 0 --all
+
 echo "---"
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "OK — all scan-repo fixtures passed"

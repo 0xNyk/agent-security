@@ -269,6 +269,32 @@ while queue:
         continue
     seg_inline = ""
     i = 0
+    # Wrappers that run another command. Matched by basename so /usr/bin/env counts.
+    # Options that take a separate argument are listed so the argument is not
+    # mistaken for the wrapped command.
+    WRAPPERS = {
+        "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+        "command": set(),
+        "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+                 "-C", "--close-from", "-D", "--chdir", "-R", "--chroot", "-T",
+                 "--command-timeout", "-U", "--other-user", "-r", "--role", "-t", "--type"},
+        "doas": {"-u", "-C"},
+        "nohup": set(),
+        "time": set(),
+        "exec": {"-a"},
+        "timeout": {"-k", "--kill-after", "-s", "--signal"},
+        "nice": {"-n", "--adjustment"},
+        "setsid": set(),
+        "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+        "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid"},
+        "chrt": {"-p", "--pid"},
+        "xargs": {"-I", "--replace", "-n", "--max-args", "-L", "--max-lines", "-P",
+                  "--max-procs", "-d", "--delimiter", "-E", "-s", "--max-chars", "-a", "--arg-file"},
+        "watch": {"-n", "--interval"},
+        "strace": {"-o", "-e", "-p", "-s", "-E", "-P", "-u"},
+        "builtin": set(),
+    }
+    KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "(", ")", "coproc"}
     while i < len(toks):
         t = toks[i]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
@@ -276,8 +302,45 @@ while queue:
                 seg_inline = t.split("=", 1)[1]
             i += 1
             continue
-        if t in ("env", "command", "sudo", "nohup", "time"):
+        if t in KEYWORDS or t in ("{", "(", "!", ")"):
             i += 1
+            continue
+        base_t = os.path.basename(t)
+        if base_t in WRAPPERS:
+            takes_arg = WRAPPERS[base_t]
+            i += 1
+            while i < len(toks):
+                a = toks[i]
+                if base_t == "env" and (a == "-S" or a == "--split-string" or a.startswith("--split-string=") or (a.startswith("-S") and len(a) > 2)):
+                    if a in ("-S", "--split-string"):
+                        val = toks[i + 1] if i + 1 < len(toks) else ""
+                        tail = toks[i + 2:]
+                    elif a.startswith("--split-string="):
+                        val = a.split("=", 1)[1]
+                        tail = toks[i + 1:]
+                    else:
+                        val = a[2:]
+                        tail = toks[i + 1:]
+                    try:
+                        toks = toks[:i] + shlex.split(val) + tail
+                    except ValueError:
+                        out("BLOCK\t2\thook:parse\tunparseable env -S string (failing closed)")
+                    break
+                if a == "--":
+                    i += 1
+                    break
+                if a.startswith("-") and a != "-":
+                    i += 1
+                    if a in takes_arg and i < len(toks):
+                        i += 1
+                    continue
+                if base_t == "timeout" and re.match(r"^[0-9.]+[smhd]?$", a):
+                    i += 1
+                    continue
+                if base_t == "chrt" and re.match(r"^[0-9]+$", a):
+                    i += 1
+                    continue
+                break
             continue
         break
     if i >= len(toks):
@@ -285,11 +348,36 @@ while queue:
     bin_tok = toks[i]
     base = os.path.basename(bin_tok)
     rest = toks[i + 1 :]
-    if base in SHELLS and "-c" in rest:
-        cidx = rest.index("-c")
-        if cidx + 1 < len(rest):
-            queue.extend(expand(rest[cidx + 1]))
-        continue
+    if base in SHELLS:
+        script = None
+        j = 0
+        while j < len(rest):
+            a = rest[j]
+            # -c, or a combined short-option group that includes c (-lc, -ec, -xc).
+            if a == "-c" or (re.fullmatch(r"-[A-Za-z]+", a) and "c" in a[1:]):
+                k = j + 1
+                if k < len(rest) and rest[k] == "--":
+                    k += 1
+                if k < len(rest):
+                    script = rest[k]
+                break
+            j += 1
+        if script is not None:
+            queue.extend(expand(script))
+            continue
+    if base == "find":
+        for j, a in enumerate(rest):
+            if a in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(rest):
+                queue.append(" ".join(shlex.quote(x) for x in rest[j + 1:] if x not in (";", "+")))
+                break
+    if base == "script":
+        for j, a in enumerate(rest):
+            if a in ("-c", "--command") and j + 1 < len(rest):
+                queue.extend(expand(rest[j + 1]))
+                break
+            if a.startswith("--command="):
+                queue.extend(expand(a.split("=", 1)[1]))
+                break
     if base == "eval":
         queue.extend(expand(" ".join(rest)))
         continue
