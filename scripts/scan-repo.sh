@@ -206,10 +206,13 @@ fi
 # ─── File list per scope ────────────────────────────────────────────────────
 # git diff names files from the repository root, so read them from there.
 if [[ "$MODE" != "all" ]]; then cd "$(git rev-parse --show-toplevel)"; fi
+# -z: git C-quotes any path containing a newline, tab, double quote, or backslash
+# (even with core.quotepath=off). A quoted name does not exist on disk, so the
+# file was silently read as empty and skipped while still being counted as scanned.
 case "$MODE" in
-  staged) git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR >"$TMP/files" ;;
-  all) git -c core.quotepath=off ls-files >"$TMP/files" ;;
-  ref) git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$REF" >"$TMP/files" ;;
+  staged) git diff --cached --name-only -z --diff-filter=ACMR >"$TMP/files" ;;
+  all) git ls-files -z >"$TMP/files" ;;
+  ref) git diff --name-only -z --diff-filter=ACMR "$REF" >"$TMP/files" ;;
 esac
 
 # The gate's own pattern definitions and fixtures would self-match — skip them.
@@ -340,7 +343,21 @@ scan_file() {
   local f="$1" c="$TMP/content"
   content_of "$f" >"$c"
   [[ -s "$c" ]] || return 0
-  grep -Iq . "$c" 2>/dev/null || return 0   # binary
+  # grep -I calls any file with a NUL byte "binary". Node and shells still run a
+  # source file that contains one, so dropping the NULs (as the package.json
+  # script-target scan already does) keeps an embedded secret visible. A file
+  # that is binary for another reason is still skipped.
+  if ! grep -Iq . "$c" 2>/dev/null; then
+    tr -d '\000' <"$c" >"$c.nonul"
+    # Valid UTF-8 after dropping NULs means the file was text with NULs in it.
+    # A real binary (PNG, archive) stays invalid UTF-8 and is still skipped.
+    if [[ -s "$c.nonul" ]] && grep -Iq . "$c.nonul" 2>/dev/null && iconv -f utf-8 -t utf-8 "$c.nonul" >/dev/null 2>&1; then
+      mv -f "$c.nonul" "$c"
+    else
+      rm -f "$c.nonul"
+      return 0   # binary
+    fi
+  fi
 
   # SECRET (CRITICAL)
   record SECRET "$f" "$(grep -nE "$KEYBLOCK_RE" "$c" | apply_allow || true)"
@@ -431,7 +448,7 @@ scan_file() {
 }
 
 SCANNED=0
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   [[ -z "$f" ]] && continue
   [[ "$f" =~ $SELF_SKIP ]] && continue
   [[ "$f" =~ $SKIP_DIRS ]] && continue

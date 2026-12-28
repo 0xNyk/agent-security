@@ -142,6 +142,26 @@ run_hook "hook blocks forge --fork-url X script --broadcast" 2 "" 'forge --fork-
 run_hook "hook blocks cast --etherscan-api-key K send" 2 "" 'cast --etherscan-api-key K send 0x1 --value 1ether'
 run_hook "hook allows spl-token --program-id X balance" 0 "" 'spl-token --program-id X balance MINT'
 run_hook "hook allows plain \$(date)" 0 "" 'echo $(date)'
+
+# Regression: wrappers, combined shell -c flags, and shell keywords hid the command.
+run_hook "hook blocks bash -lc transfer" 2 "" "bash -lc 'solana transfer DEST 1'"
+run_hook "hook blocks bash -c -- transfer" 2 "" "bash -c -- 'solana transfer DEST 1'"
+run_hook "hook blocks /usr/bin/env transfer" 2 "" "/usr/bin/env solana transfer DEST 1"
+run_hook "hook blocks env -i transfer" 2 "" "env -i solana transfer DEST 1"
+run_hook "hook blocks env -S transfer" 2 "" "env -S 'solana transfer DEST 1'"
+run_hook "hook blocks timeout transfer" 2 "" "timeout 5 solana transfer DEST 1"
+run_hook "hook blocks nice transfer" 2 "" "nice -n 5 solana transfer DEST 1"
+run_hook "hook blocks exec transfer" 2 "" "exec solana transfer DEST 1"
+run_hook "hook blocks xargs transfer" 2 "" "xargs solana transfer DEST 1"
+run_hook "hook blocks find -exec transfer" 2 "" "find . -exec solana transfer DEST 1 ;"
+run_hook "hook blocks script -c transfer" 2 "" "script -q -c 'solana transfer DEST 1' /dev/null"
+run_hook "hook blocks transfer after then" 2 "" "if true; then solana transfer DEST 1; fi"
+run_hook "hook blocks transfer in subshell" 2 "" "( solana transfer DEST 1 )"
+run_hook "hook blocks transfer in brace group" 2 "" "{ solana transfer DEST 1; }"
+run_hook "hook allows timeout balance" 0 "" "timeout 5 solana balance"
+run_hook "hook allows bash -lc balance" 0 "" "bash -lc 'solana balance'"
+run_hook "hook allows /usr/bin/env balance" 0 "" "/usr/bin/env solana balance"
+
 run_shim "shim blocks spl-token --program-id X transfer" 1 "" spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb transfer ACC 1000 DEST
 run_shim "shim blocks cast --etherscan-api-key K send" 1 "" cast --etherscan-api-key K send 0x1
 
