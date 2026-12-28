@@ -1,0 +1,16 @@
+# Example EVM pre-sign policy. Copy it and set `signer` to the wallet that
+# is about to sign. Amounts are raw token base units.
+#
+# The signer below is 20 bytes of 0x11, a synthetic address for the example
+# and the test fixtures. It is not a wallet anyone should use.
+
+signer = 0x1111111111111111111111111111111111111111
+max_approve = 0
+max_permit_ttl_seconds = 86400
+on_unknown_spender = REVIEW
+on_unknown_selector = REVIEW
+
+# Optional. One 0x address per line. Repeat the key.
+# allowed_spenders = 0x3333333333333333333333333333333333333333
+# allowed_delegates = 0x3333333333333333333333333333333333333333
+# known_recipients = 0x3333333333333333333333333333333333333333

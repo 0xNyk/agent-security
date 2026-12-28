@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **evm-presign: typed-data and calldata signing decoder.** `scripts/check-evm-sign.sh` inspects EIP-2612 / Permit2 typed data, ERC-20 `approve` / `increaseAllowance`, `setApprovalForAll`, EIP-7702 authorization lists, and `eth_sign` raw hashes. Unlimited allowances, far-future expirations, unknown spenders, collection-wide NFT approvals, untrusted 7702 delegates, and blind hash signing are flagged. Exit codes match `check-url.sh`.
+- **address-check: lookalike recipient / address-poisoning.** `scripts/check-address.sh` compares a Solana base58 or EVM 0x destination against known, allowlisted, or recent addresses and flags a non-identical destination that shares a suspicious prefix and/or suffix. The same comparison runs as solana-presign **P16** and evm-presign **E8** when `known_recipients` is set, including when a strict allowlist is not enabled.
+- **solana message-sign: off-chain inspection.** `scripts/check-solana-message.sh` inspects `signMessage` / SIWS / blind message-sign requests: opaque binary or hex payloads, SIWS domain / nonce / expiration / account mismatches, and serialized transactions disguised as off-chain messages.
+
 ## 0.6.0 — 2026-12-23
 
 - **scan-repo: files that package.json refers to.** A December 2026 PolinRider wave

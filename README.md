@@ -43,12 +43,15 @@ scripts/ioc-sweep.sh
 
 The core scripts require Bash and Git. Python 3 handles invisible-Unicode checks, hook parsing, installer JSON edits, and the Solana pre-sign check.
 
-## Nine controls, one boundary
+## Twelve controls, one boundary
 
 | Control | Run it when | Decision |
 |---|---|---|
 | [`check-url`](SKILL.md#check-url--safe-research--pre-fetch-egress-discipline) | An agent is about to fetch a URL, open a page, or download a file. | Returns `ALLOW`, `REVIEW`, or `BLOCK` from URL shape alone; the optional PreToolUse hook enforces it. |
 | [`check-solana-tx`](SKILL.md#check-solana-tx--pre-sign-policy-check) | An agent is about to sign a serialized Solana transaction. | Returns `ALLOW`, `REVIEW`, or `BLOCK` from a policy file you own. Static mode is offline. Simulation dials only an RPC URL you pass. |
+| [`check-evm-sign`](SKILL.md#check-evm-sign--evm-typed-data--calldata-pre-sign-check) | An agent is about to sign EVM typed data, calldata, an `eth_sign` hash, or an EIP-7702 authorization. | Returns `ALLOW`, `REVIEW`, or `BLOCK` from a policy file you own. Offline. |
+| [`check-address`](SKILL.md#check-address--lookalike-recipient--address-poisoning-check) | A transfer destination was pasted, scanned, or copied from history. | Flags a Solana or EVM address that looks like a known/recent address but is not identical. |
+| [`check-solana-message`](SKILL.md#check-solana-message--off-chain-message-sign-check) | An agent is about to `signMessage` or complete SIWS. | Flags opaque payloads, SIWS field mismatches, and transactions disguised as messages. |
 | [`scan`](SKILL.md#scan--leak--dropper-gate) | You are about to publish or push a repository. | Blocks credential shapes, private context, invisible Unicode, and same-file decode-to-exec patterns. |
 | [`vet`](SKILL.md#vet--vet-inbound-third-party-code-before-adoption) | You cloned code but have not installed or executed it. | Returns `ADOPT`, `REVIEW`, or `REJECT`; never runs the candidate. |
 | [`scan-content`](SKILL.md#scan-content--untrusted-content-tripwire-known-patterns-only) | An agent is about to read fetched, pasted, tool, or MCP output. | Flags known instruction-override, exfiltration, credential-solicitation, and covert-action shapes. |
@@ -76,6 +79,9 @@ flowchart LR
     disk[(This disk)] --> ioc[ioc]
     ioc -. matches published indicators .-> disk
     soltx[Solana transaction] --> presign[check-solana-tx]
+    evm[EVM signing request] --> evmcheck[check-evm-sign]
+    dest[Transfer destination] --> addr[check-address]
+    msg[Solana off-chain message] --> msgcheck[check-solana-message]
 ```
 
 ## Protect destructive GitHub operations
@@ -116,7 +122,39 @@ scripts/check-solana-tx.sh --json --policy my-policy.txt --tx 'BASE64...'
 
 Static mode makes no network call. It allowlists programs, blocks a system assign of the signer and a token authority change away from the signer, and raises delegate approvals, third-party rent closes, durable-nonce advances, unknown programs, and over-cap outflows. The lamport total is a lower bound: explicit debits only, no fee, no inner instructions. Simulation runs only when the policy sets `simulation` to `optional` or `required` and an RPC URL is supplied with `--rpc`, `SOLANA_RPC_URL`, or the policy's `rpc_url`. Nothing in this repository is an endpoint. `required` stays at least REVIEW when that call cannot be made. `ALLOW` means the configured rules did not fire.
 
-The policy format, the rule list, and the limits are in [solana-presign/README.md](solana-presign/README.md).
+The policy format, the rule list, and the limits are in [solana-presign/README.md](solana-presign/README.md). When `known_recipients` is set, rule **P16** also flags lookalike destinations even if `allowed_recipients` is unset.
+
+## Check an EVM signing request before it is signed
+
+`scripts/check-evm-sign.sh` reads typed data, calldata, an `eth_sign` hash, or an EIP-7702 authorization list and a policy file you own. It returns `ALLOW`, `REVIEW`, or `BLOCK` with the same exit codes as `check-url.sh`. Copy `evm-presign/policy.example` and set `signer` to the wallet that is about to sign:
+
+```sh
+scripts/check-evm-sign.sh --policy my-evm-policy.txt --input-file request.json
+scripts/check-evm-sign.sh --json --policy my-evm-policy.txt --input '0x095ea7b3...'
+```
+
+The checker flags unlimited EIP-2612 / Permit2 allowances, far-future permit expirations, unknown spenders, unlimited `approve` / `increaseAllowance`, `setApprovalForAll(..., true)`, untrusted EIP-7702 delegates, and `eth_sign` blind hashes. It is offline and reads no key. The rule list is in [evm-presign/README.md](evm-presign/README.md).
+
+## Check a destination for address poisoning
+
+`scripts/check-address.sh` compares one Solana or EVM destination against known, allowlisted, or recent addresses. A destination that is not identical to a known address but shares a suspicious prefix and/or suffix is a lookalike. Strict allowlist mode is not required.
+
+```sh
+scripts/check-address.sh --destination DEST --known KNOWN
+scripts/check-address.sh --json --destination DEST --known-file recent.txt
+```
+
+See [address-check/README.md](address-check/README.md).
+
+## Check an off-chain Solana message before it is signed
+
+`scripts/check-solana-message.sh` reads one `signMessage` / SIWS payload and a policy file. It flags opaque binary or hex payloads, SIWS domain / nonce / expiration / account mismatches, and serialized transactions disguised as messages.
+
+```sh
+scripts/check-solana-message.sh --policy my-message-policy.txt --message-file siws.txt
+```
+
+See [solana-presign/MESSAGE.md](solana-presign/MESSAGE.md).
 
 ## Watch the machine, not just the gates
 
@@ -151,6 +189,9 @@ These tools are Tier 1 tripwires: early, deterministic, and explainable. They do
 - `runtime` reads command lines, not memory. An implant that execs from a file, rewrites its `argv`, or sleeps between beacons does not appear. Scheduling changes how often it looks, never how deeply.
 - `ioc` matches names, paths, versions, and shapes from public reporting. A renamed payload or a compromise published after the indicator list was last updated walks past it. It reports every Action you use by tag so you can pin them, because only a full-SHA pin protects you from the next tag repoint.
 - `check-solana-tx` sees the instructions it knows how to decode, plus balance deltas when you opt into simulation. It does not see every account the signer controls, Token-2022 extensions, or the state the transaction will land in. `ALLOW` is not a proof the transaction is safe.
+- `check-evm-sign` decodes a fixed set of drain-shaped selectors and permit types. An unknown selector is REVIEW, not a proof the call is harmless. It does not read contract source.
+- `check-address` only compares against the known set you supply. A poisoned address that resembles none of those entries is not flagged.
+- `check-solana-message` does not judge whether SIWS statement text is socially engineered. A well-formed SIWS payload can still be a lure.
 
 The [coverage matrix and bypass table](references/coverage-and-limits.md) state what each detector sees, misses, and delegates to a stronger control.
 
@@ -167,7 +208,7 @@ The fixture suites create dangerous-looking examples only inside temporary repos
 ```sh
 bash tests/run-all.sh
 
-shellcheck -S warning scripts/*.sh scripts/repo-guard/*.sh scripts/research-egress/*.sh tests/*.sh
+shellcheck -S warning scripts/*.sh scripts/repo-guard/*.sh scripts/research-egress/*.sh scripts/tx-guard/*.sh tests/*.sh
 gitleaks git --no-banner --redact .
 ```
 

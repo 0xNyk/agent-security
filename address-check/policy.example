@@ -1,0 +1,10 @@
+# Example lookalike-address policy. Destinations and known addresses may be
+# Solana base58 or EVM 0x hex. Mixing chains in one comparison is skipped.
+#
+# prefix_len / suffix_len count characters after a 0x prefix on EVM
+# addresses, and from the start/end of a Solana base58 address.
+
+prefix_len = 4
+suffix_len = 4
+on_lookalike = BLOCK
+on_partial = REVIEW

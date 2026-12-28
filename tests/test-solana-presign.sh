@@ -444,6 +444,30 @@ write_policy "$TMP/precip-ok.txt" 5000 REVIEW off "allowed_recipients = $OTHER_A
 run_check "22 recipient allowlisted ALLOW" 0 --policy "$TMP/precip-ok.txt" --tx "$TX"
 expect_not "22 allowlisted no P15" "P15"
 
+# 22b. P16 lookalike destination against known_recipients, even without P15.
+LOOKALIKE="3JF3Zt2knasv82pUm7TRFWdmykUFRm3jR37Fn3PdQKy3"
+TX_LOOK="$(python3 -I - "$ROOT" "$LOOKALIKE" <<'PY'
+import runpy, sys
+root, dest_b58 = sys.argv[1], sys.argv[2]
+m = runpy.run_path(root + "/solana-presign/check_tx.py")
+dest = m["b58decode"](dest_b58)
+signer = m["SYNTHETIC_SIGNER"]
+system = m["SYSTEM_PROGRAM"]
+keys = [(signer, True, True), (dest, False, True), (system, False, False)]
+data = (2).to_bytes(4, "little") + (5000).to_bytes(8, "little")
+print(m["build_transaction_b64"](keys, [(2, [0, 1], data)]))
+PY
+)"
+write_policy "$TMP/pknown.txt" 5000 REVIEW off "known_recipients = $OTHER_ADDR"
+run_check "22b lookalike dest BLOCK" 2 --policy "$TMP/pknown.txt" --tx "$TX_LOOK"
+expect_in "22b reason P16" "P16"
+write_policy "$TMP/pknown-ok.txt" 5000 REVIEW off "known_recipients = $OTHER_ADDR"
+TX="$(fx sol-at-cap)"
+run_check "22b known dest ALLOW" 0 --policy "$TMP/pknown-ok.txt" --tx "$TX"
+expect_not "22b known no P16" "P16"
+run_check "22b no known set stays ALLOW" 0 --policy "$TMP/p1.txt" --tx "$TX_LOOK"
+expect_not "22b unset known_recipients no P16" "P16"
+
 # 23. Parsed-inner decoding, MoveStake, CreateAccount allowlist (unit level).
 if ! python3 -I "$ROOT/tests/solana_presign_unit.py"; then
   FAILURES=$((FAILURES + 1))
