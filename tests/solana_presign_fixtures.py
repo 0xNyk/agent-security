@@ -5,6 +5,7 @@ No keys. Addresses are repeated-byte patterns from solana-presign/check_tx.py.
 """
 from __future__ import annotations
 
+import base64
 import runpy
 import sys
 from pathlib import Path
@@ -238,6 +239,8 @@ def _jito_tip(lamports: int) -> str:
 def fixture(name: str) -> str:
     if name == "sol-at-cap":
         return _transfer(5000)
+    if name == "sol-at-cap-hex":
+        return base64.b64decode(_transfer(5000)).hex()
     if name == "sol-over":
         return _transfer(5001)
     if name == "sol-small":

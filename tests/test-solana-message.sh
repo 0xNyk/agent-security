@@ -147,7 +147,7 @@ expect_in "6 reason M1" "M1"
 TX="$(python3 -I "$TXFIX" sol-at-cap)"
 run_check "7 tx-as-message BLOCK" 2 --policy "$TMP/p.txt" --message "$TX" --now "$NOW"
 expect_in "7 reason M7" "M7"
-HEX_TX="$(python3 -I -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).hex())' "$TX")"
+HEX_TX="$(python3 -I "$TXFIX" sol-at-cap-hex)"
 run_check "7 hex tx BLOCK" 2 --policy "$TMP/p.txt" --message "$HEX_TX" --now "$NOW"
 expect_in "7 hex M7" "M7"
 
