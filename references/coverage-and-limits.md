@@ -526,3 +526,48 @@ Every verdict includes a non-empty "not checked" list, including ALLOW. `ALLOW` 
 configured rules did not fire. It does not prove the transaction is safe. Acceptance
 fixtures and a local mock RPC live in `tests/test-solana-presign.sh`. No live cluster is
 contacted by the tests.
+
+- **P16.** When `known_recipients` is set, a System `Transfer` destination that is not
+  identical to a known address but shares a 4-character prefix and suffix with a
+  different middle is BLOCK. Prefix-only or suffix-only is REVIEW. The rule does not
+  run when `known_recipients` is empty. It does not require `allowed_recipients`.
+
+## EVM pre-sign check
+
+`scripts/check-evm-sign.sh` is a local verdict on one EVM signing request against a
+policy file the operator owns. Exit codes match `check-url.sh`. The implementation is
+`evm-presign/check_sign.py`. It does not sign and does not read a key.
+
+### What it decides
+
+- **E1 / E2 / E3.** EIP-2612 `Permit` and Permit2 `PermitSingle`, `PermitBatch`,
+  `PermitTransferFrom` (and batch / witness variants): unlimited or over-cap
+  allowances, expirations farther than `max_permit_ttl_seconds`, unknown spenders.
+- **E4.** ERC-20 `approve` / `increaseAllowance` calldata. Unlimited is BLOCK. A zero
+  `approve` is a revoke.
+- **E5.** `setApprovalForAll(operator, true)`.
+- **E6.** EIP-7702 authorization whose delegate is not on `allowed_delegates`.
+- **E7.** `eth_sign` of a raw hash.
+- **E8.** Lookalike destination against `known_recipients`.
+- **E9.** A selector or typed-data shape this checker does not decode.
+
+### What it does not decide
+
+- Contract source, proxies, multicall, or `permit()` calldata.
+- Whether a finite allowance is later increased.
+- Initialization calldata installed by an EIP-7702 delegate.
+
+## Lookalike address check
+
+`scripts/check-address.sh` compares one destination against a known set. **A1** is a
+prefix-and-suffix match with a different middle. **A2** / **A3** are prefix-only or
+suffix-only. It cannot flag a poisoned address that resembles none of the known
+entries. `ALLOW` does not mean the destination is trusted.
+
+## Off-chain Solana message check
+
+`scripts/check-solana-message.sh` inspects `signMessage` / SIWS payloads. It flags
+opaque binary or hex (**M1**), unstructured text (**M2**), SIWS domain / nonce /
+expiration / account mismatches (**M3–M6**), and serialized transactions disguised as
+messages (**M7**). It does not judge whether SIWS statement text is a social-engineering
+lure.

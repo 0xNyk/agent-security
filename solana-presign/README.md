@@ -31,6 +31,9 @@ Plain text, `key = value`, `#` comments. Unknown keys are an error, so a typo do
 | `max_priority_fee_lamports` | Optional. Caps estimated `ComputeBudget` priority fee (`SetComputeUnitLimit` × `SetComputeUnitPrice`). Over cap is `BLOCK` (`P14`). Even when unset, priority fees count toward `max_outflow_lamports`. |
 | `max_jito_tip_lamports` | Optional. Caps SOL transfers from `signer` to the 8 canonical Jito MEV tip accounts. Over cap is `BLOCK` (`P14`). |
 | `allowed_recipients` | Optional, repeatable. One base58 destination per line. When set, any System `Transfer` from `signer` to an unlisted destination is `BLOCK` (`P15`). |
+| `known_recipients` | Optional, repeatable. One base58 destination per line. When set, a transfer destination that is not identical to a known address but shares a prefix and/or suffix is `P16`. This runs even when `allowed_recipients` is unset. |
+| `lookalike_prefix_len` | Optional. Base58 prefix length for `P16`. Default `4`. |
+| `lookalike_suffix_len` | Optional. Base58 suffix length for `P16`. Default `4`. |
 
 RPC URL precedence, and only when simulation is `optional` or `required`: `--rpc`, then `SOLANA_RPC_URL`, then `rpc_url`. `simulation = off` does not read or dial any of them. There is no built-in endpoint. Requests go directly to the URL you pass; proxy environment variables are not used.
 
@@ -55,6 +58,7 @@ RPC URL precedence, and only when simulation is `optional` or `required`: `--rpc
 | P13 | Token-2022 `InitializePermanentDelegate` or `TransferHookExtension` (BLOCK); `InitializeMintCloseAuthority`, `TransferFeeExtension`, `ConfidentialTransferExtension`, `CpiGuardExtension` (REVIEW) | BLOCK / REVIEW |
 | P14 | `ComputeBudget` priority fee exceeds `max_priority_fee_lamports` (or `max_outflow_lamports`), or Jito tip exceeds `max_jito_tip_lamports` | BLOCK |
 | P15 | System `Transfer` destination is not on `allowed_recipients` (when configured) | BLOCK |
+| P16 | System `Transfer` destination is a lookalike of a `known_recipients` entry (prefix and suffix match, middle differs: BLOCK; prefix-only or suffix-only: REVIEW) | BLOCK / REVIEW |
 | ALT | A v0 transaction names address lookup tables that were not resolved | REVIEW |
 | IX | A System or Token instruction is not a layout this checker recognizes | REVIEW |
 | T1 | A token cap could not be applied (mint missing on a plain `Transfer`, or a simulated token balance had no owner) | REVIEW |
@@ -75,6 +79,7 @@ Static lamports counted toward the cap: System `Transfer`, `TransferWithSeed`, `
 - Accounts the signer controls other than this address and token accounts whose owner field is the signer. A nonce account or a PDA is outside the cap.
 - Whether the simulation matches the state the transaction will land in. `replaceRecentBlockhash` and `sigVerify: false` are set so an unsigned transaction can be simulated. A failed simulation is not treated as a successful outflow.
 - Multisig members beyond the authority account named on the instruction.
+- Lookalike destinations, unless `known_recipients` is set. Off-chain `signMessage` / SIWS payloads are a separate check: [MESSAGE.md](MESSAGE.md).
 
 ## Simulation request
 

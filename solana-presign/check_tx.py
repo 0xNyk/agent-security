@@ -125,6 +125,9 @@ class Policy:
     max_priority_fee_lamports: int | None = None
     max_jito_tip_lamports: int | None = None
     allowed_recipients: frozenset[bytes] = frozenset()
+    known_recipients: frozenset[bytes] = frozenset()
+    lookalike_prefix_len: int = 4
+    lookalike_suffix_len: int = 4
 
 
 def b58encode(data: bytes) -> str:
@@ -1058,6 +1061,9 @@ def load_policy(text: str) -> Policy:
     max_priority_fee: int | None = None
     max_jito_tip: int | None = None
     allowed_recipients: list[bytes] = []
+    known_recipients: list[bytes] = []
+    lookalike_prefix_len = 4
+    lookalike_suffix_len = 4
     seen_single: set[str] = set()
     lines = text.splitlines()
     if len(lines) > 10000:
@@ -1072,6 +1078,8 @@ def load_policy(text: str) -> Policy:
         "on_durable_nonce",
         "max_priority_fee_lamports",
         "max_jito_tip_lamports",
+        "lookalike_prefix_len",
+        "lookalike_suffix_len",
     }
     for line_no, raw_line in enumerate(lines, 1):
         line = raw_line.split("#", 1)[0].strip()
@@ -1134,6 +1142,19 @@ def load_policy(text: str) -> Policy:
             if recipient is None:
                 raise PolicyError(f"line {line_no}: allowed_recipients entry is not a pubkey")
             allowed_recipients.append(recipient)
+        elif key == "known_recipients":
+            recipient = pubkey_from_b58(value)
+            if recipient is None:
+                raise PolicyError(f"line {line_no}: known_recipients entry is not a pubkey")
+            known_recipients.append(recipient)
+        elif key == "lookalike_prefix_len":
+            lookalike_prefix_len = _parse_u64_token(value, line_no, "lookalike_prefix_len")
+            if lookalike_prefix_len < 1 or lookalike_prefix_len > 16:
+                raise PolicyError(f"line {line_no}: lookalike_prefix_len must be between 1 and 16")
+        elif key == "lookalike_suffix_len":
+            lookalike_suffix_len = _parse_u64_token(value, line_no, "lookalike_suffix_len")
+            if lookalike_suffix_len < 1 or lookalike_suffix_len > 16:
+                raise PolicyError(f"line {line_no}: lookalike_suffix_len must be between 1 and 16")
         else:
             raise PolicyError(f"line {line_no}: unknown key {key}")
     if signer is None:
@@ -1153,6 +1174,9 @@ def load_policy(text: str) -> Policy:
         max_priority_fee_lamports=max_priority_fee,
         max_jito_tip_lamports=max_jito_tip,
         allowed_recipients=frozenset(allowed_recipients),
+        known_recipients=frozenset(known_recipients),
+        lookalike_prefix_len=lookalike_prefix_len,
+        lookalike_suffix_len=lookalike_suffix_len,
     )
 
 
@@ -1163,6 +1187,51 @@ def read_policy_file(path: str) -> Policy:
     except OSError as exc:
         raise PolicyError(f"cannot read policy file: {exc.strerror}") from exc
     return load_policy(text)
+
+
+def _lookalike_kind(dest: str, known: str, prefix_len: int = 4, suffix_len: int = 4) -> str | None:
+    if dest == known:
+        return "exact"
+    if len(dest) < prefix_len + suffix_len or len(known) < prefix_len + suffix_len:
+        return None
+    prefix = dest[:prefix_len] == known[:prefix_len]
+    suffix = dest[-suffix_len:] == known[-suffix_len:]
+    if prefix and suffix:
+        return "both"
+    if prefix:
+        return "prefix"
+    if suffix:
+        return "suffix"
+    return None
+
+
+def _flag_lookalike(
+    dest: bytes, policy: Policy, reasons: list[tuple[str, str, str]]
+) -> None:
+    if not policy.known_recipients or dest in policy.known_recipients:
+        return
+    dest_b58 = b58encode(dest)
+    for known in policy.known_recipients:
+        kind = _lookalike_kind(
+            dest_b58,
+            b58encode(known),
+            policy.lookalike_prefix_len,
+            policy.lookalike_suffix_len,
+        )
+        if kind == "both":
+            _add(
+                reasons,
+                "BLOCK",
+                "P16",
+                f"destination {dest_b58} matches prefix and suffix of known {b58encode(known)} with a different middle",
+            )
+        elif kind in ("prefix", "suffix"):
+            _add(
+                reasons,
+                "REVIEW",
+                "P16",
+                f"destination {dest_b58} shares a prefix or suffix with known {b58encode(known)}",
+            )
 
 
 def _add(reasons: list[tuple[str, str, str]], verdict: str, rule_id: str, detail: str) -> None:
@@ -1319,6 +1388,7 @@ def _consider(
                         "P15",
                         f"sol transfer destination {b58encode(dest)} is not on allowed_recipients",
                     )
+                _flag_lookalike(dest, policy, reasons)
     if kind == "token_transfer" and parsed.get("authority") == policy.signer:
         amount = parsed.get("amount")
         mint = parsed.get("mint")
@@ -1612,6 +1682,7 @@ def _permanent_limits() -> list[str]:
         "durable-nonce lifetime is not analyzed",
         "allowlisted programs other than System, Token, Stake, BPF Upgradeable Loader, and ComputeBudget are not decoded instruction by instruction",
         "accounts the signer controls, other than this address and token accounts owned by it, are outside the outflow cap",
+        "lookalike destinations are compared only when known_recipients is set",
     ]
 
 

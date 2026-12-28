@@ -1,0 +1,11 @@
+# Example off-chain Solana message policy. Copy it and set `signer` to the
+# wallet that is about to sign. `expected_domain` is the SIWS relying party.
+#
+# The signer below is 32 bytes of 0x11, a synthetic address for the example
+# and the test fixtures. It is not a wallet anyone should use.
+
+signer = 29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2
+expected_domain = example.com
+max_siws_ttl_seconds = 600
+max_message_bytes = 4096
+on_unstructured = REVIEW

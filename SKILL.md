@@ -25,8 +25,11 @@ description: >-
   crates.io releases, worm loaders in package caches, hijacked GitHub Actions used by
   tag, and agent / IDE config injection), and check-solana-tx (pre-sign policy check
   for one serialized Solana transaction; static mode is offline, simulation dials only
-  an RPC URL the operator passes). Verbs: scan, vet, scan-content, check-url,
-  check-solana-tx, research-egress-install, guard-install, guard-status, harden, runtime, ioc.
+  an RPC URL the operator passes), check-evm-sign (EVM typed-data, calldata,
+  eth_sign, and EIP-7702 pre-sign inspection), check-address (lookalike /
+  address-poisoning check for Solana and EVM destinations), and
+  check-solana-message (off-chain signMessage / SIWS inspection). Verbs: scan, vet, scan-content, check-url,
+  check-solana-tx, check-evm-sign, check-address, check-solana-message, research-egress-install, guard-install, guard-status, harden, runtime, ioc.
   CLEAN means no known pattern matched; it does not mean safe. Defensive use only —
   not an attacker toolkit.
 metadata:
@@ -233,10 +236,52 @@ sign. Enforces rules **P1–P15**: program allowlist, `System::Assign`, `Token::
 `AuthorizeNonceAccount` (P10), `Stake::Authorize/Withdraw/SetLockup` (P11),
 `BPFLoaderUpgradeable` `Upgrade/SetAuthority/Close` (P12), Token-2022 dangerous extensions
 `PermanentDelegate`/`TransferHook`/`TransferFee` (P13), `ComputeBudget` priority-fee &
-Jito tip caps (P14), optional `allowed_recipients` allowlist (P15), and SOL/token outflow caps.
+Jito tip caps (P14), optional `allowed_recipients` allowlist (P15), optional
+`known_recipients` lookalike check (P16), and SOL/token outflow caps.
 Static mode (`simulation = off`) makes no network call; simulation runs only when the policy
 asks and you pass `--rpc` or `SOLANA_RPC_URL`. This repository ships no endpoint and reads
 no keypair. See `solana-presign/README.md` and `references/blockchain-signing-security.md`.
+
+### `check-evm-sign` — EVM typed-data & calldata pre-sign check
+
+Before a wallet or an agent signs EVM typed data, calldata, an `eth_sign` hash, or
+an EIP-7702 authorization, run it against a policy file you own. Output is
+`ALLOW` / `REVIEW` / `BLOCK`, exit `0` / `1` / `2`.
+
+```sh
+scripts/check-evm-sign.sh --policy my-evm-policy.txt --input-file request.json
+```
+
+Copy `evm-presign/policy.example` and set `signer`. Flags unlimited EIP-2612 /
+Permit2 allowances (E1), far-future expirations (E2), unknown spenders (E3),
+unlimited `approve` / `increaseAllowance` (E4), `setApprovalForAll(..., true)` (E5),
+untrusted EIP-7702 delegates (E6), and `eth_sign` blind hashes (E7). See
+`evm-presign/README.md`.
+
+### `check-address` — lookalike recipient / address-poisoning check
+
+Compare one Solana base58 or EVM 0x destination against known, allowlisted, or
+recent addresses. A destination that is not identical to a known address but
+shares a suspicious prefix and/or suffix is flagged. Strict allowlist mode is
+not required.
+
+```sh
+scripts/check-address.sh --destination DEST --known KNOWN
+```
+
+See `address-check/README.md`.
+
+### `check-solana-message` — off-chain message-sign check
+
+Before `signMessage` or SIWS, inspect the payload. Flags opaque binary or hex
+messages, SIWS domain / nonce / expiration / account mismatches, and serialized
+transactions disguised as off-chain messages.
+
+```sh
+scripts/check-solana-message.sh --policy my-message-policy.txt --message-file siws.txt
+```
+
+See `solana-presign/MESSAGE.md`.
 
 ### `tx-guard` — active hard-block guard for blockchain & Solana CLIs
 
@@ -514,6 +559,9 @@ bash tests/test-harden.sh        # harden-check scope-parsing (mock gh auth stat
 bash tests/test-scan-content.sh  # untrusted-content tripwire fixtures (positive per class + benign negatives)
 bash tests/test-check-url.sh     # safe-research URL classifier (ALLOW/REVIEW/BLOCK fixtures)
 bash tests/test-solana-presign.sh  # Solana pre-sign policy check (synthetic fixtures, local mock RPC)
+bash tests/test-evm-sign.sh      # EVM typed-data / calldata / eth_sign / EIP-7702 fixtures
+bash tests/test-check-address.sh # lookalike Solana and EVM destination fixtures
+bash tests/test-solana-message.sh # off-chain SIWS / blind message-sign fixtures
 bash tests/test-research-egress-hook.sh  # PreToolUse fetch gate fixtures
 bash tests/test-runtime-audit.sh # runtime audit fixtures (captured ps tables, drift, BLIND failure mode)
 bash tests/test-runtime-audit-install.sh # scheduler install/status/uninstall (dry-run, throwaway HOME)
